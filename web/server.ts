@@ -70,6 +70,17 @@ export async function createServer(options: ServerOptions) {
   const runtime = new WebRuntime(options.stateDir, options.outputRoot);
   await runtime.init();
 
+  // 容器重启后凭证仍在 /data 卷里：自动恢复后台引擎，继续扫描/下载未完成任务。
+  // 之前只有配置凭证时才 start()，导致重启后任务显示"扫描中"却无人消费、日志空白。
+  // 后台异步执行，避免 captcha 预热的网络等待阻塞 HTTP 服务监听。
+  if (runtime.credentialsReady()) {
+    void runtime.start().catch(err => {
+      console.log("[start] 自动恢复引擎失败：" + String((err as Error)?.message ?? err));
+    });
+  } else {
+    console.log("[start] 未检测到已保存凭证，等待在设置页配置账号后启动引擎");
+  }
+
   const routes = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const path = url.pathname;

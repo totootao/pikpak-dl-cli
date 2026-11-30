@@ -404,6 +404,10 @@ export class WebRuntime {
   async cancel(id: string): Promise<void> { if (this.session) await this.session.command({ kind: "cancel", id }); }
   async retry(id: string): Promise<void> {
     console.log(`[retry] 收到重试请求 id=${id} session=${this.session ? "有" : "无"}`);
+    if (!this.session && this.credentialsReady()) {
+      // 引擎尚未启动（如刚重启、自动恢复未完成）：先启动，确保重试的任务有人消费。
+      await this.start();
+    }
     if (this.session) await this.session.command({ kind: "retry", id });
     else { this.store.retry(this.store.config("active_account")!, id); }
     const s = this.store.summary(this.store.config("active_account")!, id);
