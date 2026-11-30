@@ -282,8 +282,11 @@ export class WebRuntime {
 
   private emit(event: RuntimeEvent): void {
     const text = this.describe(event);
-    this.eventLog.push({ at: new Date().toISOString(), type: event.type, text });
+    const at = new Date().toISOString();
+    this.eventLog.push({ at, type: event.type, text });
     if (this.eventLog.length > 300) this.eventLog.shift();
+    // 同步打到容器 stdout，方便 `docker logs` 排错（Web 页面与 Docker 日志一致）。
+    console.log(`[event] ${at} ${event.type}${text ? " " + text : ""}`);
     for (const l of this.listeners) { try { l(event); } catch { /* ignore */ } }
   }
 
@@ -293,6 +296,7 @@ export class WebRuntime {
       case "started": return "下载引擎已启动";
       case "stopped": return "下载引擎已停止";
       case "received": return `已接收任务${id}`;
+      case "trace": return `trace: ${event.reason ?? ""}`;
       case "scanning": return `正在扫描分享${id}`;
       case "scan_error": return `扫描失败${id}：${event.reason ?? "未知错误"}`;
       case "saving": return `正在转存${id}`;
@@ -312,6 +316,7 @@ export class WebRuntime {
     if (this.started) return;
     if (!this.credentialsReady()) throw new AppError("login_required");
     const account = this.store.config("active_account")!;
+    console.log(`[start] 引擎启动 account=${account}`);
     this.accountId = account;
     // 容器重启后 captcha 缓存丢失，按持久化的账号 ID 重新预热。
     await this.ensureCaptcha(account);
@@ -398,8 +403,11 @@ export class WebRuntime {
   // 取消 / 重试 / 删除任务。
   async cancel(id: string): Promise<void> { if (this.session) await this.session.command({ kind: "cancel", id }); }
   async retry(id: string): Promise<void> {
+    console.log(`[retry] 收到重试请求 id=${id} session=${this.session ? "有" : "无"}`);
     if (this.session) await this.session.command({ kind: "retry", id });
     else { this.store.retry(this.store.config("active_account")!, id); }
+    const s = this.store.summary(this.store.config("active_account")!, id);
+    console.log(`[retry] 完成后状态 status=${s.status} total=${s.total} reason=${s.reason ?? "none"}`);
   }
   async deleteJob(id: string): Promise<void> {
     // 任务库没有删除分享记录的方法；用取消标记替代，避免误删仍在下载的文件。

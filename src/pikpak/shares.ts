@@ -26,21 +26,25 @@ function fileSize(value: unknown): bigint | null {
 
 // incremental=true 时逐个目录扫描：每扫完一个目录就返回（complete=false 表示还有目录未扫），
 // 让调度器先把这批文件下载完再继续扫下一个目录，实现「扫描一个文件夹→下载→再扫下一个」。
-export async function scanShare(store: Store, secrets: SecretStore, api: Pick<PikpakClient, "request">, scan: Scan, signal?: AbortSignal, incremental = false): Promise<{ files: number; issues: number; complete: boolean; yielded?: boolean }> {
+export async function scanShare(store: Store, secrets: SecretStore, api: Pick<PikpakClient, "request">, scan: Scan, signal?: AbortSignal, incremental = false, onTrace?: (msg: string) => void): Promise<{ files: number; issues: number; complete: boolean; yielded?: boolean }> {
+  const trace = (msg: string) => onTrace?.(`[scan] ${msg}`);
   const share = store.share(scan.accountId, scan.shareId);
   const init = signal ? { signal } : {};
   const interrupted = () => { if (signal?.aborted) throw new ShareScanError("interrupted"); };
   try {
     interrupted();
     const access = await loadShareAccess(secrets, scan.secretRef, scan.accountId, share.remoteId);
+    trace(`请求 share 根: shareId=${share.remoteId} passCode=${access.passCode ? "有" : "空"}`);
     const query = new URLSearchParams({ share_id: share.remoteId, pass_code: access.passCode });
     const root = await api.request(scan.accountId, `/drive/v1/share?${query}`, init);
+    trace(`share 根响应: ${JSON.stringify(root).slice(0, 300)}`);
     const grant = requireShareAccess(root);
     if (typeof root.title === "string") store.captureTitle(scan, root.title);
     store.queueDirectory(scan, "", []);
     let directory;
     while ((directory = store.nextDirectory(scan))) {
       store.startDirectory(scan, directory.remoteId);
+      trace(`扫描目录: ${directory.remoteId || "(根)"} path=${JSON.stringify(directory.path.map(p => p.name))}`);
       let page = "";
       do {
         interrupted();
@@ -48,6 +52,7 @@ export async function scanShare(store: Store, secrets: SecretStore, api: Pick<Pi
         const parameters = new URLSearchParams({ share_id: share.remoteId, pass_code_token: grant, page_token: page, limit: "100" });
         if (directory.remoteId) parameters.set("parent_id", directory.remoteId);
         const data = await api.request(scan.accountId, `/drive/v1/share/detail?${parameters}`, init);
+        trace(`目录响应: code=${data.error_code ?? 0} files=${Array.isArray(data.files) ? data.files.length : "非数组"} next=${typeof data.next_page_token === "string" ? "有" : "无"}`);
         interrupted(); requireShareAccess(data);
         if (!Array.isArray(data.files)) throw new ShareScanError("invalid_metadata");
         for (const [index, raw] of data.files.entries()) {

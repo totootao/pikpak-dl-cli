@@ -35,6 +35,13 @@ export class Engine {
   private readonly restore: Restore;
   private readonly space: SpaceManager;
   private blocked = false;
+  // 扫描诊断日志去重：空闲时 scanOnce 每 500ms 调用，避免 nextScan=null 刷屏。
+  private lastScanDiag = "";
+  private scanDiag(msg: string): void {
+    if (msg === this.lastScanDiag) return;
+    this.lastScanDiag = msg;
+    this.event({ type: "trace", reason: msg });
+  }
   // 进度节流按文件分别计算，多个文件同时下载时互不挤占。
   private readonly progressAt = new Map<string, number>();
   // 下载池（add-concurrent-file-downloads 决策 2）：已转存、正在下载、校验或发布的文件，每个有自己的中断控制器。
@@ -291,20 +298,28 @@ export class Engine {
   private async awaitDownloads(shareId: string, signal: AbortSignal): Promise<void> {
     const account = this.drive.accountId;
     const deadline = Date.now() + 6 * 60 * 60 * 1000; // 6 小时兜底，避免异常文件占用扫描队列
+    this.event({ type: "trace", reason: `awaitDownloads 开始: pending=${this.store.hasPendingFiles(account, shareId)} aborted=${signal.aborted} blocked=${this.blocked} pause=${this.store.paused(account)?.reason ?? "none"}` });
+    let ticks = 0;
     while (!signal.aborted && !this.blocked && !this.store.paused(account) && !this.store.rateLimited(account)) {
-      if (!this.store.hasPendingFiles(account, shareId)) return;
-      if (Date.now() >= deadline) return;
+      if (!this.store.hasPendingFiles(account, shareId)) { this.event({ type: "trace", reason: `awaitDownloads 结束: 文件已消费完 (等待${ticks}秒)` }); return; }
+      if (Date.now() >= deadline) { this.event({ type: "trace", reason: "awaitDownloads 结束: 达6小时兜底" }); return; }
+      if (++ticks % 30 === 0) this.event({ type: "trace", reason: `awaitDownloads 等待中: ${ticks}秒 仍有pending` });
       await this.wait(1000, signal);
     }
+    this.event({ type: "trace", reason: `awaitDownloads 中断: aborted=${signal.aborted} blocked=${this.blocked} pause=${this.store.paused(account)?.reason ?? "none"}` });
   }
   private async scanOnce(signal: AbortSignal): Promise<boolean> {
     const account = this.drive.accountId, pause = this.store.paused(account);
-    if (signal.aborted || this.blocked || (pause && scanBlockingPauses.includes(pause.reason)) || this.store.rateLimited(account)) return false;
+    if (signal.aborted || this.blocked || (pause && scanBlockingPauses.includes(pause.reason)) || this.store.rateLimited(account)) {
+      this.scanDiag(`scanOnce 跳过: aborted=${signal.aborted} blocked=${this.blocked} pause=${pause?.reason ?? "none"} rateLimited=${this.store.rateLimited(account)}`);
+      return false;
+    }
     const scan = this.store.nextScan(account);
-    if (!scan) return false;
+    if (!scan) { this.scanDiag("scanOnce: nextScan=null（没有可扫描分享，重试后revision未递增或retryAt未到）"); return false; }
     this.event({ type: "scanning", id: scan.shareId });
     try {
-      const result = await scanShare(this.store, this.secrets, this.drive.api, scan, signal, this.options.incrementalScan === true);
+      const result = await scanShare(this.store, this.secrets, this.drive.api, scan, signal, this.options.incrementalScan === true, msg => this.event({ type: "trace", reason: msg }));
+      this.event({ type: "trace", reason: `scanShare 返回: files=${result.files} issues=${result.issues} complete=${result.complete} yielded=${result.yielded ?? false}` });
       if (result.yielded) {
         // 增量扫描：本文件夹的文件已入库，先等它们下载完再扫下一个文件夹。
         // 下载由独立的 step 循环并行消费，这里只做带超时的等待，避免忙循环。
