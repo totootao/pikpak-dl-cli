@@ -39,6 +39,8 @@ bun web/launch.ts
    - 获取方法：无痕窗口打开 <https://mypikpak.com/drive> 并登录 → F12 控制台执行
      `JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token` → 复制输出的字符串。
    - 注意：**不要点退出登录**（会吊销 token），填完直接关闭无痕窗口。
+   - 本程序固定用 PikPak **网页客户端**（client_id `YUMx5nI8ZU8Ap8pm`）刷新 token，与网页登录签发的凭证匹配。若你之前用过旧版本，重新填一次 token 即会自动切换到正确的客户端。
+   - 若设置页提示 `invalid_grant`：token 已被网页刷新轮换过（token 单次有效，网页每次刷新都会换新），请用上面的方法**重新获取一个新 token** 再填；复制时确保完整、无多余空格/换行，注意区分 `0/O`、`1/l`。
 3. **下载**：回到主页，粘贴分享链接和提取码（支持官方复制的整段分享文本），点「开始下载」。
 4. **查看进度**：任务列表显示进度条、文件数与已下载大小；下方运行日志显示扫描/转存/下载事件。
 

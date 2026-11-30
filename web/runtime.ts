@@ -21,6 +21,24 @@ import { AppError } from "../src/errors";
 import { FileSecrets } from "./secrets";
 import { saveActiveFiles } from "../src/runtime/active-files";
 import { saveConnections } from "../src/download/connections";
+import type { Transport } from "../src/pikpak/protocol";
+
+// 网页端签发的 refresh_token 只能用「网页 client」刷新（client_id 与 token 绑定）。
+// 原项目会动态注册一个新 client 并用它 refresh，导致 key does not match / invalid_grant。
+// 这里固定使用 PikPak 官方网页客户端凭据（AList / Gopeed 等均在用）。
+const WEB_CLIENT = {
+  clientId: "YUMx5nI8ZU8Ap8pm",
+  clientSecret: "dbw2OtmVEeuUvIptb1Coyg",
+  redirectUri: "http://127.0.0.1/callback",
+  authMethod: "client_secret_post" as const,
+};
+
+// PikPak 会对「浏览器 UA + client_secret」返回 permission_denied，
+// 因此认证相关请求统一使用非浏览器 UA（与 AList 的 okhttp 行为一致）。
+const apiTransport: Transport = (input, init) => fetch(input, {
+  ...init,
+  headers: { "User-Agent": "okhttp/4.9.0", ...(init?.headers ?? {}) },
+});
 
 export type JobView = {
   id: string;
@@ -71,18 +89,20 @@ export class WebRuntime {
     try { this.lock = acquireQueueLock(paths.lock); }
     catch { /* 另一个实例持锁；仍以只读方式读取状态 */ }
     this.store = new Store(paths.database, !this.lock);
-    this.sessionManager = new SessionManager(this.secrets);
+    this.sessionManager = new SessionManager(this.secrets, apiTransport);
   }
 
   // 用 refresh_token 建立会话（无需浏览器 OAuth）。
   async configureCredentials(refreshToken: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
     const token = refreshToken.trim();
     if (!token) throw new AppError("invalid_input");
+    // 固定写入网页 client，确保 refresh / 后续续期都用签发 token 的同一个 client。
+    await this.secrets.set("openid-client.v1", JSON.stringify(WEB_CLIENT));
     const client = await this.sessionManager.client();
-    // 用 refresh_token 换取 access_token。
-    const tokens = await refresh(client, token, transport);
-    const id = await identity(tokens.accessToken, transport);
-    await quotaReadable(tokens.accessToken, transport);
+    // 用 refresh_token 换取 access_token（非浏览器 UA，避免 permission_denied）。
+    const tokens = await refresh(client, token, apiTransport);
+    const id = await identity(tokens.accessToken, apiTransport);
+    await quotaReadable(tokens.accessToken, apiTransport);
     // 清掉旧会话后写入新会话。
     await this.sessionManager.logout().catch(() => {});
     const accountId = await this.sessionManager.accept({ ...tokens, refreshToken: tokens.refreshToken ?? token }, client);
