@@ -286,7 +286,8 @@ export class WebRuntime {
     this.eventLog.push({ at, type: event.type, text });
     if (this.eventLog.length > 300) this.eventLog.shift();
     // 同步打到容器 stdout，方便 `docker logs` 排错（Web 页面与 Docker 日志一致）。
-    console.log(`[event] ${at} ${event.type}${text ? " " + text : ""}`);
+    // progress 每 250ms 一条，打进 stdout 会刷屏（页面进度条仍从 eventLog/listeners 正常更新），故只跳过它的 stdout。
+    if (event.type !== "progress") console.log(`[event] ${at} ${event.type}${text ? " " + text : ""}`);
     for (const l of this.listeners) { try { l(event); } catch { /* ignore */ } }
   }
 
