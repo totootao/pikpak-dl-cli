@@ -51,6 +51,26 @@ bun web/launch.ts
 - 登录 Cookie 为 `HttpOnly`（180 天），密钥来自 `WEB_SECRET`。如需让所有设备重新登录，修改 `WEB_SECRET` 即可。
 - 服务默认监听 `0.0.0.0`，请只在可信网络使用，或用反代理 + HTTPS 暴露。
 
+## Docker 部署
+
+镜像已通过 GitHub Actions 自动发布到 Docker Hub：**`totootao/cloud-downloader`**（镜像名与元数据均为中性名称，不含项目原名）。
+
+```bash
+docker run -d \
+  --name cloud-downloader \
+  -p 7788:7788 \
+  -e WEB_PASSWORD=你的密码 \
+  -v /your/path/data:/data \
+  totootao/cloud-downloader:latest
+```
+
+- `-v /your/path/data:/data`：持久化 Web 登录密码、PikPak 凭证、任务库和下载文件（容器内 `/data/state` 与 `/data/downloads`）。不挂载也能跑，但重启后数据会丢。
+- `WEB_PASSWORD`：不设则首次启动随机生成，用 `docker logs cloud-downloader` 查看。
+- 其他环境变量（`WEB_PORT`、`WEB_OUTPUT` 等）见上表。
+- 可用标签：`latest`、`sha-<提交>`、`YYYYMMDD-HHMMSS`。
+
+镜像由 `.github/workflows/docker-publish.yml` 在 push 到 main（改动涉及 Dockerfile/web/src/workflow）或手动触发（workflow_dispatch）时自动构建推送。Docker Hub 用户名与 token 以加密 Secrets（`DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）形式存于仓库 Settings → Secrets and variables → Actions。
+
 ## 目录结构
 
 ```
