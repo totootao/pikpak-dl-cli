@@ -56,18 +56,34 @@ bun web/launch.ts
 镜像已通过 GitHub Actions 自动发布到 Docker Hub：**`totootao/cloud-downloader`**（镜像名与元数据均为中性名称，不含项目原名）。
 
 ```bash
+# 先删除已存在的同名容器（不存在也不报错），避免名称/端口冲突
+docker rm -f cloud-downloader 2>/dev/null || true
+
 docker run -d \
   --name cloud-downloader \
+  --restart unless-stopped \
   -p 7788:7788 \
   -e WEB_PASSWORD=你的密码 \
   -v /your/path/data:/data \
   totootao/cloud-downloader:latest
 ```
 
+- `docker rm -f cloud-downloader`：删除已安装的同名旧容器（`|| true` 保证容器不存在时命令不中断），再启动新的，避免重复运行导致名称或端口冲突。
+- `--restart unless-stopped`：**除非手动停止（`docker stop`），否则容器总会重启**——包括 Docker 守护进程重启、宿主机开机自启、以及进程异常退出。手动 `docker stop` 后不会自动拉起。
 - `-v /your/path/data:/data`：持久化 Web 登录密码、PikPak 凭证、任务库和下载文件（容器内 `/data/state` 与 `/data/downloads`）。不挂载也能跑，但重启后数据会丢。
 - `WEB_PASSWORD`：不设则首次启动随机生成，用 `docker logs cloud-downloader` 查看。
 - 其他环境变量（`WEB_PORT`、`WEB_OUTPUT` 等）见上表。
 - 可用标签：`latest`、`sha-<提交>`、`YYYYMMDD-HHMMSS`。
+
+常用管理命令：
+
+```bash
+docker stop cloud-downloader      # 手动停止（因 unless-stopped，不会自动重启）
+docker start cloud-downloader     # 手动启动
+docker restart cloud-downloader   # 重启
+docker logs -f cloud-downloader   # 查看日志
+docker rm -f cloud-downloader     # 删除容器
+```
 
 镜像由 `.github/workflows/docker-publish.yml` 在 push 到 main（改动涉及 Dockerfile/web/src/workflow）或手动触发（workflow_dispatch）时自动构建推送。Docker Hub 用户名与 token 以加密 Secrets（`DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）形式存于仓库 Settings → Secrets and variables → Actions。
 
