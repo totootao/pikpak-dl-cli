@@ -6,7 +6,7 @@
 - 🌐 浏览器里粘贴分享链接 + 提取码即可下载
 - 🔒 密码登录，登录状态保持 **180 天**（HMAC 签名 Cookie）
 - 🎯 **同时只下载 1 个任务**（单任务串行）
-- 🔑 PikPak 凭证在网页设置页单独填写（refresh_token），不写死在代码里
+- 🔑 PikPak 凭证在网页设置页配置：支持账号密码自动登录（推荐）或手动填 refresh_token，均不写死在代码里
 - 📊 实时任务进度与运行日志
 - 🖥️ 无需系统钥匙串 / 剪贴板 / 浏览器 OAuth，适合服务器、容器、无头环境
 
@@ -35,12 +35,18 @@ bun web/launch.ts
 ## 使用
 
 1. **登录**：浏览器打开 `http://服务器IP:7788`，输入密码。
-2. **配置凭证**：点右上角「设置」，填写 PikPak 的 `refresh_token` 并保存。
-   - 获取方法：无痕窗口打开 <https://mypikpak.com/drive> 并登录 → F12 控制台执行
-     `JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token` → 复制输出的字符串。
-   - 注意：**不要点退出登录**（会吊销 token），填完直接关闭无痕窗口。
-   - 本程序固定用 PikPak **网页客户端**（client_id `YUMx5nI8ZU8Ap8pm`）刷新 token，与网页登录签发的凭证匹配。若你之前用过旧版本，重新填一次 token 即会自动切换到正确的客户端。
-   - 若设置页提示 `invalid_grant`：token 已被网页刷新轮换过（token 单次有效，网页每次刷新都会换新），请用上面的方法**重新获取一个新 token** 再填；复制时确保完整、无多余空格/换行，注意区分 `0/O`、`1/l`。
+2. **配置凭证**：点右上角「设置」，两种方式二选一。
+
+   **方式 A（推荐）：账号登录**
+   填 PikPak 账号（邮箱）和密码，点「登录并自动配置」。由容器自己走你配置的代理完成登录、拿到 refresh_token 并由程序持续自动续期，**不用手工复制 token**。密码只在本次请求的内存中使用，不落盘、不写日志。若提示 `AccessProhibited`，说明容器出口仍是机房 IP，检查 `HTTP_PROXY` / `HTTPS_PROXY` 是否指向可用的住宅/家庭代理。
+
+   **方式 B（备用）：手动填 refresh_token**
+   - token **是一次性的**：用过、被网页自动轮换、或别的端登录挤掉都会作废，**不要复用旧串**。
+   - 步骤：① 关掉其它已登录 PikPak 的窗口/App；② 新开无痕窗口打开 <https://mypikpak.com/drive>，**先退出登录再重新登录**（只刷新页面拿到的还是旧的失效值）；③ 登录后立刻在 F12 控制台执行
+     `copy(JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token)`，用 `copy()` 一键复制整串，别手动选中长字符串；④ 立刻粘贴保存，成功后直接关闭无痕窗口，不要再点退出登录或打开该账号网页。
+   - 也可以直接粘贴整段 `credentials_...` JSON，程序会自动提取 `refresh_token`。
+   - 本程序固定用 PikPak **网页客户端**（client_id `YUMx5nI8ZU8Ap8pm`）刷新 token，与网页登录签发的凭证匹配。
+   - 若提示 `invalid_grant`：说明这个 token 已被 PikPak 判定失效，只能重新登录拿全新的；复制时也要确保完整、无多余空格/换行，注意区分 `0/O`、`1/l`。
 3. **下载**：回到主页，粘贴分享链接和提取码（支持官方复制的整段分享文本），点「开始下载」。
 4. **查看进度**：任务列表显示进度条、文件数与已下载大小；下方运行日志显示扫描/转存/下载事件。
 
