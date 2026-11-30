@@ -232,7 +232,16 @@ export class Engine {
   async settleReleases(): Promise<void> { await Promise.allSettled([...this.releases]); }
   private async local(file: FileRecord): Promise<FileWorkspace> {
     try { return await FileWorkspace.open(this.store, this.drive.accountId, file.shareId, this.filesystem); }
-    catch (error) { this.pause("target_unavailable", file.id); throw error; }
+    catch (error) {
+      // 把真实错误码/消息打进日志：此前一律吞成 target_unavailable，无法区分
+      // 目录不存在(ENOENT)、无权限(EACCES)、身份变化(needs_reconciliation)等根因。
+      const code = (error as { code?: string })?.code ?? (error instanceof AppError ? error.code : undefined) ?? "unknown";
+      const message = error instanceof Error ? error.message : String(error);
+      let outputRoot = "?";
+      try { outputRoot = this.store.share(this.drive.accountId, file.shareId).outputRoot; } catch { /* 只读诊断 */ }
+      this.event({ type: "trace", reason: `local 打开输出目录失败: code=${code} msg=${message} outputRoot=${outputRoot}` });
+      this.pause("target_unavailable", file.id); throw error;
+    }
   }
   async resumeLocalPause(signal?: AbortSignal): Promise<void> {
     this.store.recheckCancelledPause(this.drive.accountId);

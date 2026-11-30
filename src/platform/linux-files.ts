@@ -65,12 +65,14 @@ function status(fd: number, name: Buffer = empty, flags = AT_EMPTY_PATH): Status
 }
 // x64 与 arm64 的 glibc struct statfs 布局相同：f_bsize@8、f_bavail@32、f_fsid@56、f_frsize@72。
 function filesystem(fd: number): Buffer { const buffer = Buffer.alloc(128); check(c().fstatfs(fd, buffer)); return buffer; }
-// 卷标识取 f_fsid（ext4、xfs、btrfs 由文件系统 UUID 派生）；文件标识为 inode 加创建时间，文件系统不提供创建时间时记为 0:0。
+// 卷标识优先取 f_fsid（ext4、xfs、btrfs 由文件系统 UUID 派生）；文件标识为 inode 加创建时间，文件系统不提供创建时间时记为 0:0。
+// 降级：NFS/SMB/fuse 等网络挂载（如 NAS）的 f_fsid 常为全 0，此时改用 statx 的 st_dev(major:minor) 作为卷标识。
+// st_dev 在任何文件系统上都存在，能区分不同挂载点；加 "dev:" 前缀与 fsid 的十六进制区分。
 function identity(fd: number): FileIdentity {
-  const fsid = filesystem(fd).subarray(56, 64);
-  if (fsid.every(byte => byte === 0)) fail("volume-identity-unavailable");
   const info = status(fd);
-  return { volume: fsid.toString("hex"), file: `${info.inode}:${info.birth ?? "0:0"}` };
+  const fsid = filesystem(fd).subarray(56, 64);
+  const volume = fsid.every(byte => byte === 0) ? `dev:${info.device}` : fsid.toString("hex");
+  return { volume, file: `${info.inode}:${info.birth ?? "0:0"}` };
 }
 const settle = <T>(run: (done: (error: NodeJS.ErrnoException | null, value?: T) => void) => void) =>
   new Promise<T>((resolve, reject) => run((error, value) => error ? reject(error) : resolve(value as T)));

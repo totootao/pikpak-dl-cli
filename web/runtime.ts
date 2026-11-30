@@ -342,6 +342,14 @@ export class WebRuntime {
     }
     const root = this.getOutputRoot();
     await mkdir(root, { recursive: true });
+    // 每个分享有自己的 output_root（改过目录或旧任务可能不同）。启动时不预建这些目录，
+    // 下载时 FileWorkspace.open 会因目录不存在抛错，被一律归类为 target_unavailable 并永久暂停，
+    // 表现为"扫描完成但零下载"。这里统一补齐，避免历史任务卡死。
+    for (const share of this.store.shares(account)) {
+      if (!share.outputRoot || share.outputRoot === root) continue;
+      try { await mkdir(share.outputRoot, { recursive: true }); }
+      catch (err) { console.log(`[start] 预建分享目录失败 ${share.outputRoot}: ${String((err as Error)?.message ?? err)}`); }
+    }
     const filesystem = systemFiles();
     const secrets = this.secrets;
     const client = new PikpakClient(this.sessionManager, this.store, apiTransport);
