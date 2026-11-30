@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PikPak 下载器 · 登录</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-body">
+<div class="login-card">
+  <div class="login-logo">
+    <div class="logo-mark">P</div>
+    <h1>PikPak 下载器</h1>
+    <p>请输入访问密码</p>
+  </div>
+  <form id="loginForm">
+    <input type="password" id="password" placeholder="访问密码" autocomplete="current-password" autofocus required>
+    <div id="err" class="err"></div>
+    <button type="submit">登 录</button>
+  </form>
+  <p class="hint">登录状态保持 180 天</p>
+</div>
+<script>
+document.getElementById('loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const password = document.getElementById('password').value;
+  const err = document.getElementById('err');
+  err.textContent = '';
+  try {
+    const res = await fetch('/api/login', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ password }) });
+    const data = await res.json();
+    if (data.ok) location.href = '/';
+    else { err.textContent = data.reason === 'wrong_password' ? '密码错误，请重试' : '登录失败'; }
+  } catch { err.textContent = '网络错误，请重试'; }
+});
+</script>
+</body>
+</html>

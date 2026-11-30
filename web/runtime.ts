@@ -1,0 +1,274 @@
+// Web 运行时：复用原项目核心引擎（Engine / Store / Drive / SessionManager），
+// 但用文件凭证、dummy 剪贴板驱动，专注"单任务串行下载"的 Web 场景。
+import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { Store } from "../src/state/store";
+import { prepareState } from "../src/state/paths";
+import { acquireQueueLock } from "../src/state/lock";
+import { SessionManager } from "../src/auth/session";
+import { PikpakClient } from "../src/pikpak/client";
+import { Drive } from "../src/pikpak/drive";
+import { AccountTier } from "../src/pikpak/tier";
+import { Engine, type RuntimeEvent } from "../src/runtime/engine";
+import { RuntimeSession } from "../src/runtime/session";
+import { IntakeReceiver } from "../src/intake/receiver";
+import { systemFiles } from "../src/platform/file-system";
+import { refresh, identity, quotaReadable, transport } from "../src/pikpak/protocol";
+import type { Clipboard } from "../src/intake/clipboard";
+import type { ClipboardSnapshot } from "../src/platform/types";
+import { AppError } from "../src/errors";
+import { FileSecrets } from "./secrets";
+import { saveActiveFiles } from "../src/runtime/active-files";
+import { saveConnections } from "../src/download/connections";
+
+export type JobView = {
+  id: string;
+  shareId: string;
+  title: string | null;
+  state: string;
+  cancelled: boolean;
+  bytes: number;
+  size: number;
+  percent: number;
+  reason: string | null;
+  files: number;
+  completed: number;
+};
+
+const dummyClipboard: Clipboard = {
+  async read(): Promise<ClipboardSnapshot | null> { return null; },
+  async close(): Promise<void> {},
+};
+
+export class WebRuntime {
+  readonly secrets: FileSecrets;
+  private store!: Store;
+  private sessionManager!: SessionManager;
+  private drive!: Drive;
+  private client!: PikpakClient;
+  private session: RuntimeSession | null = null;
+  private engine: Engine | null = null;
+  private abort: AbortController | null = null;
+  private running: Promise<void> | null = null;
+  private listeners = new Set<(event: RuntimeEvent) => void>();
+  private lock: { release(): void } | null = null;
+  private eventLog: Array<{ at: string; type: string; text: string }> = [];
+  private started = false;
+  private accountId: string | null = null;
+  private outputRoot: string;
+  private stateDir: string;
+
+  constructor(stateDir: string, outputRoot: string) {
+    this.stateDir = stateDir;
+    this.outputRoot = outputRoot;
+    this.secrets = new FileSecrets(join(stateDir, "secrets.json"));
+  }
+
+  async init(): Promise<void> {
+    await this.secrets.load();
+    const paths = await prepareState(this.stateDir);
+    try { this.lock = acquireQueueLock(paths.lock); }
+    catch { /* 另一个实例持锁；仍以只读方式读取状态 */ }
+    this.store = new Store(paths.database, !this.lock);
+    this.sessionManager = new SessionManager(this.secrets);
+  }
+
+  // 用 refresh_token 建立会话（无需浏览器 OAuth）。
+  async configureCredentials(refreshToken: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
+    const token = refreshToken.trim();
+    if (!token) throw new AppError("invalid_input");
+    const client = await this.sessionManager.client();
+    // 用 refresh_token 换取 access_token。
+    const tokens = await refresh(client, token, transport);
+    const id = await identity(tokens.accessToken, transport);
+    await quotaReadable(tokens.accessToken, transport);
+    // 清掉旧会话后写入新会话。
+    await this.sessionManager.logout().catch(() => {});
+    const accountId = await this.sessionManager.accept({ ...tokens, refreshToken: tokens.refreshToken ?? token }, client);
+    this.store.ensureAccount(accountId);
+    this.store.setConfig("active_account", accountId);
+    this.store.clearAuthenticationPause(accountId);
+    // 单任务串行：同时只下载 1 个文件；连接数适中。
+    saveActiveFiles(this.store, 1);
+    saveConnections(this.store, 8);
+    this.accountId = accountId;
+    const profile = await this.sessionManager.profile(accountId);
+    return { accountId, profile };
+  }
+
+  hasCredentials(): boolean { return this.secrets.hasCredentials(); }
+
+  async clearCredentials(): Promise<void> {
+    await this.stopRuntime();
+    await this.sessionManager?.logout().catch(() => {});
+    await this.secrets.clearCredentials();
+    this.accountId = null;
+  }
+
+  credentialsReady(): boolean {
+    return this.hasCredentials() && Boolean(this.store?.config("active_account"));
+  }
+
+  setOutputRoot(path: string): void {
+    this.store.setConfig("output_root", path);
+    this.outputRoot = path;
+  }
+
+  getOutputRoot(): string {
+    return this.store.config("output_root") ?? this.outputRoot;
+  }
+
+  subscribe(listener: (event: RuntimeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: RuntimeEvent): void {
+    const text = this.describe(event);
+    this.eventLog.push({ at: new Date().toISOString(), type: event.type, text });
+    if (this.eventLog.length > 300) this.eventLog.shift();
+    for (const l of this.listeners) { try { l(event); } catch { /* ignore */ } }
+  }
+
+  private describe(event: RuntimeEvent): string {
+    const id = "id" in event && event.id ? ` ${event.id}` : "";
+    switch (event.type) {
+      case "started": return "下载引擎已启动";
+      case "stopped": return "下载引擎已停止";
+      case "received": return `已接收任务${id}`;
+      case "scanning": return `正在扫描分享${id}`;
+      case "saving": return `正在转存${id}`;
+      case "downloading": return `正在下载${id}`;
+      case "completed": return `文件完成${id}`;
+      case "paused": return `已暂停：${event.reason}`;
+      case "intake_issues": return "分享文本解析有问题，请检查链接与提取码";
+      case "intake_failed": return `任务提交失败：${event.reason}`;
+      case "command_failed": return `操作失败：${event.reason}`;
+      case "progress": return "";
+      default: return `${event.type}${id}`;
+    }
+  }
+
+  // 启动后台执行器（幂等）。
+  async start(): Promise<void> {
+    if (this.started) return;
+    if (!this.credentialsReady()) throw new AppError("login_required");
+    const account = this.store.config("active_account")!;
+    this.accountId = account;
+    const root = this.getOutputRoot();
+    await mkdir(root, { recursive: true });
+    const filesystem = systemFiles();
+    const secrets = this.secrets;
+    const client = new PikpakClient(this.sessionManager, this.store);
+    const drive = new Drive(client, account);
+    const tier = new AccountTier(client, account, this.store);
+    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined, { tier });
+    const receiver = new IntakeReceiver(this.store, secrets, account, root);
+    const session = new RuntimeSession(this.store, account, engine, receiver, dummyClipboard);
+    // 关闭剪贴板监听：Web 只走手动提交。
+    this.store.setConfig("clipboard_watch", "0");
+    this.session = session;
+    this.engine = engine;
+    this.abort = new AbortController();
+    this.started = true;
+    this.running = session.run(this.abort.signal)
+      .catch(err => { this.eventLog.push({ at: new Date().toISOString(), type: "error", text: String(err?.message ?? err) }); })
+      .finally(async () => { await filesystem.close(); });
+  }
+
+  async stopRuntime(): Promise<void> {
+    this.abort?.abort();
+    if (this.running) await Promise.race([this.running, new Promise(r => setTimeout(r, 8000))]);
+    this.started = false;
+    this.session = null;
+    this.engine = null;
+    this.abort = null;
+    this.running = null;
+  }
+
+  // 提交分享任务；text 可以是链接+提取码，或整段复制的分享文本。
+  async submit(text: string): Promise<{ ok: boolean; ids: string[]; issues: string[]; reason?: string }> {
+    if (!this.credentialsReady()) return { ok: false, ids: [], issues: [], reason: "login_required" };
+    if (!this.started) await this.start();
+    const result = await this.session!.command({ kind: "submitText", text });
+    return result.ok
+      ? { ok: true, ids: result.ids, issues: result.issues }
+      : { ok: false, ids: [], issues: [], reason: result.reason };
+  }
+
+  // 补填提取码。
+  async setPassCode(id: string, passCode: string): Promise<{ ok: boolean; reason?: string }> {
+    if (!this.session) return { ok: false, reason: "not_running" };
+    const result = await this.session.command({ kind: "setPassCode", id, passCode });
+    return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+  }
+
+  // 任务列表（含进度）。
+  jobs(): JobView[] {
+    if (!this.store) return [];
+    const account = this.store.config("active_account");
+    if (!account) return [];
+    const shares = this.store.shares(account);
+    return shares.map(share => {
+      const views = this.store.fileViews(account, share.id);
+      let bytes = 0n, size = 0n, completed = 0;
+      for (const f of views) {
+        bytes += f.checkpoint ?? 0n;
+        size += f.size ?? 0n;
+        if (f.state === "completed") completed += 1;
+      }
+      const summary = this.store.summary(account, share.id);
+      const percent = size > 0n ? Math.min(100, Math.round(Number(bytes * 100n / size))) : 0;
+      return {
+        id: share.id,
+        shareId: share.remoteId,
+        title: share.title ?? null,
+        state: summary.status,
+        cancelled: Boolean(share.cancelled),
+        bytes: Number(bytes),
+        size: Number(size),
+        percent,
+        reason: summary.reason ?? null,
+        files: summary.total,
+        completed: summary.completed,
+      };
+    });
+  }
+
+  // 取消 / 重试 / 删除任务。
+  async cancel(id: string): Promise<void> { if (this.session) await this.session.command({ kind: "cancel", id }); }
+  async retry(id: string): Promise<void> {
+    if (this.session) await this.session.command({ kind: "retry", id });
+    else { this.store.retry(this.store.config("active_account")!, id); }
+  }
+  async deleteJob(id: string): Promise<void> {
+    // 任务库没有删除分享记录的方法；用取消标记替代，避免误删仍在下载的文件。
+    await this.cancel(id);
+  }
+
+  account(): { id: string; name: string | null; email: string | null } | null {
+    const id = this.store?.config("active_account");
+    if (!id) return null;
+    // 名称/邮箱从已保存的会话资料读取较麻烦，这里返回 ID 即可。
+    return { id, name: null, email: null };
+  }
+
+  events(since = 0): Array<{ at: string; type: string; text: string }> { return this.eventLog.slice(since); }
+
+  status(): { ready: boolean; running: boolean; account: string | null; outputRoot: string | null; jobs: number } {
+    return {
+      ready: this.credentialsReady(),
+      running: this.started,
+      account: this.store?.config("active_account") ?? null,
+      outputRoot: this.store?.config("output_root") ?? null,
+      jobs: this.store ? this.store.shares(this.store.config("active_account") ?? "").length : 0,
+    };
+  }
+
+  close(): void {
+    this.abort?.abort();
+    this.store?.close();
+    this.lock?.release();
+  }
+}

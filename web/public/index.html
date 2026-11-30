@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PikPak 下载器</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="logo-mark">P</span><span>PikPak 下载器</span></div>
+    <div class="topbar-right">
+      <span id="accountChip" class="chip">未配置账号</span>
+      <button id="settingsBtn" class="btn-ghost">⚙ 设置</button>
+      <button id="logoutBtn" class="btn-ghost">退出</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- 未配置凭证时的引导 -->
+    <section id="setupBanner" class="banner hidden">
+      <div class="banner-icon">🔑</div>
+      <div class="banner-text">
+        <h2>先配置 PikPak 账号</h2>
+        <p>下载需要你的 PikPak 凭证。请在浏览器登录 <a href="https://mypikpak.com" target="_blank">mypikpak.com</a> 后获取 refresh_token（设置页有获取方法），然后到设置页填写。</p>
+      </div>
+      <button id="setupGo" class="btn-primary">去设置</button>
+    </section>
+
+    <!-- 提交任务 -->
+    <section class="card">
+      <div class="card-head"><h2>新建下载任务</h2><span class="badge">同时只下载 1 个</span></div>
+      <p class="muted">粘贴 PikPak 分享链接和提取码（支持官方复制的整段分享文本）。</p>
+      <textarea id="shareInput" rows="4" placeholder="https://mypikpak.com/s/xxxxxx&#10;提取码：abcd"></textarea>
+      <div class="row">
+        <span id="submitHint" class="hint-inline"></span>
+        <button id="submitBtn" class="btn-primary">开始下载</button>
+      </div>
+    </section>
+
+    <!-- 任务列表 -->
+    <section class="card">
+      <div class="card-head"><h2>任务列表</h2><button id="refreshBtn" class="btn-ghost">刷新</button></div>
+      <div id="jobList" class="job-list">
+        <div class="empty">暂无任务</div>
+      </div>
+    </section>
+
+    <!-- 事件日志 -->
+    <section class="card">
+      <div class="card-head"><h2>运行日志</h2></div>
+      <div id="eventLog" class="event-log"><div class="muted">暂无日志</div></div>
+    </section>
+  </main>
+</div>
+
+<!-- 设置弹窗 -->
+<div id="settingsModal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head"><h2>设置</h2><button id="closeSettings" class="btn-ghost">✕</button></div>
+
+    <div class="field">
+      <label>PikPak 凭证（refresh_token）</label>
+      <p class="muted small">在浏览器无痕窗口登录 <a href="https://mypikpak.com/drive" target="_blank">mypikpak.com/drive</a>，F12 控制台执行：<code>JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token</code>，复制输出的字符串填入下方。<b>不要点退出登录</b>（会吊销 token），填完直接关闭无痕窗口。</p>
+      <textarea id="tokenInput" rows="3" placeholder="粘贴 refresh_token"></textarea>
+      <div class="row">
+        <span id="credStatus" class="hint-inline"></span>
+        <button id="saveToken" class="btn-primary">保存凭证</button>
+      </div>
+    </div>
+
+    <hr>
+
+    <div class="field">
+      <label>下载目录</label>
+      <div class="row">
+        <input id="outputInput" type="text" placeholder="/root/Downloads/PikPak">
+        <button id="saveOutput" class="btn-secondary">保存</button>
+      </div>
+    </div>
+
+    <div class="field danger-zone">
+      <label>危险操作</label>
+      <button id="clearCreds" class="btn-danger">清除 PikPak 凭证</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
