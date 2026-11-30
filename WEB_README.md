@@ -64,12 +64,18 @@ docker run -d \
   --restart unless-stopped \
   -p 7788:7788 \
   -e WEB_PASSWORD=你的密码 \
+  -e HTTP_PROXY=http://192.168.3.254:7890 \
+  -e HTTPS_PROXY=http://192.168.3.254:7890 \
+  -e NO_PROXY=localhost,127.0.0.1 \
   -v /your/path/data:/data \
   totootao/cloud-downloader:latest
 ```
 
 - `docker rm -f cloud-downloader`：删除已安装的同名旧容器（`|| true` 保证容器不存在时命令不中断），再启动新的，避免重复运行导致名称或端口冲突。
 - `--restart unless-stopped`：**除非手动停止（`docker stop`），否则容器总会重启**——包括 Docker 守护进程重启、宿主机开机自启、以及进程异常退出。手动 `docker stop` 后不会自动拉起。
+- `HTTP_PROXY` / `HTTPS_PROXY`：容器内 PikPak 的 API 请求与下载直链都走此代理（已实测 Bun 原生 `fetch` 遵循这两个变量）。PikPak 会屏蔽机房 IP，走住宅/家庭出口代理可避免 `PROHIBITED`。协议用 `http://` 前缀（即使代理转发 HTTPS 流量，环境变量值也是 http）。
+- `NO_PROXY`：排除本地地址，避免容器内访问自身服务时也走代理。
+- **代理可达性**：`192.168.3.254` 是局域网地址，需保证容器能路由到它。若代理软件只监听 `127.0.0.1`，容器将连不上——请把代理的「允许局域网连接」打开，或把地址换成宿主机在容器网络内可达的 IP。
 - `-v /your/path/data:/data`：持久化 Web 登录密码、PikPak 凭证、任务库和下载文件（容器内 `/data/state` 与 `/data/downloads`）。不挂载也能跑，但重启后数据会丢。
 - `WEB_PASSWORD`：不设则首次启动随机生成，用 `docker logs cloud-downloader` 查看。
 - 其他环境变量（`WEB_PORT`、`WEB_OUTPUT` 等）见上表。
