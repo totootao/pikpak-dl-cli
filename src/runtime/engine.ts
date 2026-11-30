@@ -42,6 +42,14 @@ export class Engine {
     this.lastScanDiag = msg;
     this.event({ type: "trace", reason: msg });
   }
+  // 调度诊断日志去重：step/presave 空闲时每 500ms 调用，把"静默跳过"的原因打进日志，
+  // 避免"扫描完成但零下载"时日志一片死寂、无法定位是哪种暂停/限流挡住了消费端。
+  private lastDispatchDiag = "";
+  private dispatchDiag(msg: string): void {
+    if (msg === this.lastDispatchDiag) return;
+    this.lastDispatchDiag = msg;
+    this.event({ type: "trace", reason: msg });
+  }
   // 进度节流按文件分别计算，多个文件同时下载时互不挤占。
   private readonly progressAt = new Map<string, number>();
   // 下载池（add-concurrent-file-downloads 决策 2）：已转存、正在下载、校验或发布的文件，每个有自己的中断控制器。
@@ -354,7 +362,10 @@ export class Engine {
   }
   private async presaveOnce(signal: AbortSignal): Promise<boolean> {
     const account = this.drive.accountId;
-    if (signal.aborted || this.blocked || this.store.paused(account) || this.store.config("queue_paused") === "1" || this.store.rateLimited(account)) return false;
+    if (signal.aborted || this.blocked || this.store.paused(account) || this.store.config("queue_paused") === "1" || this.store.rateLimited(account)) {
+      this.dispatchDiag(`presave 跳过: aborted=${signal.aborted} blocked=${this.blocked} pause=${this.store.paused(account)?.reason ?? "none"} queue_paused=${this.store.config("queue_paused") ?? "0"} rateLimited=${this.store.rateLimited(account)}`);
+      return false;
+    }
     if (Date.now() < this.presaveWaitUntil) return false;
     // 选择与登记之间没有 await：串行步骤与手动释放据此避开这个文件。
     const file = this.store.nextPresave(account, Date.now(), [...this.pool.keys(), ...this.releasing]);
@@ -398,7 +409,10 @@ export class Engine {
   private async stepOnce(signal: AbortSignal): Promise<boolean> {
     const account = this.drive.accountId;
     // 用户暂停与系统暂停分开记录，任一存在都不调度新的转存、下载或回收；对已发出操作的核对不受影响。扫描见 scan。
-    if (signal.aborted || this.blocked || this.store.paused(account) || this.store.config("queue_paused") === "1" || this.store.rateLimited(account)) return false;
+    if (signal.aborted || this.blocked || this.store.paused(account) || this.store.config("queue_paused") === "1" || this.store.rateLimited(account)) {
+      this.dispatchDiag(`step 跳过: aborted=${signal.aborted} blocked=${this.blocked} pause=${this.store.paused(account)?.reason ?? "none"} queue_paused=${this.store.config("queue_paused") ?? "0"} rateLimited=${this.store.rateLimited(account)}`);
+      return false;
+    }
     await this.options.tier?.refresh(signal);
     const capacity = this.capacity();
     if (this.pool.size >= capacity) return false;

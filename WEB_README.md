@@ -126,6 +126,13 @@ docker logs --tail 200 cloud-downloader     # 或 docker logs -f cloud-downloade
 
 排查时把日志里 `[quota] ...` 开头的行完整贴出即可进一步定位。
 
+**扫描完成（日志有 `scanned`）但文件一直 0/总数、没有任何 `saving`/`downloading` 事件**：这说明下载/转存循环被某个暂停或限流挡住了。这类暂停在命中时原本是静默跳过的（日志一片死寂），新版已做两件事：
+- 容器启动时自动清除上一次运行残留的**所有**暂停、限流和队列暂停（日志会显示 `[start] 已清除上次运行残留的 ...`）——重启后 token/出口 IP/空间条件可能已变化，旧的判断不该继续卡住下载；真正的条件问题会在下一轮重新检测并重新暂停；
+- 消费端被挡住时会打 `step 跳过:` / `presave 跳过:` 日志，明确标出是哪种原因（`pause=traffic_quota` / `rateLimited` / `queue_paused` 等）。看到该行即可对号入座：
+  - `pause=traffic_quota` / `local_space` / `target_unavailable`：上次运行的条件暂停，重启已自动清；若运行中再次出现，说明条件真的不满足（流量受限/本地空间不足/目录不可写）；
+  - `rateLimited=true`：触发了 429，等日志里的限流窗口过去即可；
+  - `queue_paused=1`：队列被手动暂停，执行"全部开始"恢复。
+
 ## 目录结构
 
 ```

@@ -320,14 +320,25 @@ export class WebRuntime {
     this.accountId = account;
     // 容器重启后 captcha 缓存丢失，按持久化的账号 ID 重新预热。
     await this.ensureCaptcha(account);
-    // 清掉上次运行残留的认证暂停：该标记表示"上一次 token 不可用"，重启后应重新尝试。
-    // 否则 scanOnce 会因为 pause=authentication 每一步都跳过，日志只剩[start]却永远不扫描。
-    // 若 token 真的失效，后续扫描会再次暂停，并把服务端原始错误打进日志，便于定位。
+    // 清掉上次运行残留的所有运行时标记：暂停、限流、队列暂停都是上一次进程对当时环境
+    // （token、出口 IP、云盘空间）的判断，重启后条件可能已变化，应重新评估。
+    // 关键：扫描只被 authentication/permission/database 阻断，但下载与转存被【所有】暂停阻断，
+    // 且命中时静默跳过——残留 traffic_quota/local_space 等会导致"扫描完成但零下载"。
+    // 真正的条件问题会在下一轮下载/转存中重新检测并重新暂停，不会因清除而丢失。
     const residual = this.store.paused(account);
-    if (residual && residual.reason === "authentication") {
-      this.store.clearAuthenticationPause(account);
-      console.log("[start] 已清除上次运行残留的 authentication 暂停，恢复扫描");
-      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: "已清除认证暂停，恢复扫描" });
+    const rateLimited = this.store.rateLimited(account);
+    const queuePaused = this.store.config("queue_paused") === "1";
+    if (residual) this.store.clearAllPauses(account);
+    if (rateLimited) this.store.clearRateLimit(account);
+    if (queuePaused) this.store.setConfig("queue_paused", "0");
+    if (residual || rateLimited || queuePaused) {
+      const parts: string[] = [];
+      if (residual) parts.push(`暂停=${residual.reason}`);
+      if (rateLimited) parts.push("限流");
+      if (queuePaused) parts.push("队列暂停");
+      const msg = `[start] 已清除上次运行残留的 ${parts.join("/")}，恢复扫描与下载`;
+      console.log(msg);
+      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: msg });
     }
     const root = this.getOutputRoot();
     await mkdir(root, { recursive: true });

@@ -118,6 +118,10 @@ export class Store {
     const until = BigInt(Math.min(Number.MAX_SAFE_INTEGER, Date.now() + Math.max(0, delayMs)));
     this.run("INSERT INTO config VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", `rate_limit:${accountId}`, until.toString());
   }
+  // 清除残留限流：限流到期时间持久化在 config 中，重启后若仍在窗口内会让 step/presave 静默跳过。
+  clearRateLimit(accountId: string): void {
+    this.run("DELETE FROM config WHERE key=?", `rate_limit:${accountId}`);
+  }
   rateLimited(accountId: string): boolean {
     return this.rateDelay(accountId) > 0;
   }
@@ -739,6 +743,13 @@ export class Store {
   paused(accountId: string): Pause | null { return this.get("SELECT reason,file_id AS fileId FROM pauses WHERE account_id=?", accountId); }
   clearAuthenticationPause(accountId: string): void {
     this.run("DELETE FROM pauses WHERE account_id=? AND reason IN ('authentication','permission')", accountId);
+  }
+  // 容器重启后清除所有残留的系统暂停。暂停是上一次进程对当时环境（token、出口 IP、空间、限流）的判断，
+  // 重启后这些条件可能已变化；若只清 authentication/permission，残留的 traffic_quota/local_space 等
+  // 会让 step/presave 每一步静默跳过（而扫描不受这些暂停影响照常完成），表现为"扫描完但零下载"。
+  // 真正的条件问题会在下一轮下载/转存中重新检测并重新暂停，不会因清除而丢失。
+  clearAllPauses(accountId: string): void {
+    this.run("DELETE FROM pauses WHERE account_id=?", accountId);
   }
   recheckCancelledPause(accountId: string): void {
     const pause = this.paused(accountId);

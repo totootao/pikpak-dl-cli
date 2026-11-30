@@ -377,3 +377,24 @@ test("deleteShare 级联移除分享及其文件，不触碰另一账号或另�
   expect(reopened.findShare("account-a", "synthetic-share")).toBe(null);
 });
 
+test("重启清理：clearAllPauses 清除所有类型暂停，clearRateLimit 只清目标账号", () => {
+  const f = fixture();
+  // 逐一写入各种暂停（每次会覆盖），最终验证 clearAllPauses 不受 reason 限制。
+  f.store.pause("account-a", "traffic_quota");
+  f.store.pause("account-b", "authentication");
+  f.store.clearAllPauses("account-a");
+  expect(f.store.paused("account-a")).toBe(null);
+  expect(f.store.paused("account-b")?.reason).toBe("authentication");
+  // 限流清理按账号隔离。
+  f.store.rateLimit("account-a", 600000);
+  f.store.rateLimit("account-b", 600000);
+  expect(f.store.rateLimited("account-a")).toBe(true);
+  f.store.clearRateLimit("account-a");
+  expect(f.store.rateLimited("account-a")).toBe(false);
+  expect(f.store.rateLimited("account-b")).toBe(true);
+  // 重开后仍然生效（持久化）。
+  const reopened = f.reopen();
+  expect(reopened.paused("account-a")).toBe(null);
+  expect(reopened.rateLimited("account-a")).toBe(false);
+});
+
