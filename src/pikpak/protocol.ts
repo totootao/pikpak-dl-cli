@@ -17,7 +17,9 @@ const serverTimes = new WeakMap<object, number>();
 export const serverTime = (data: Record<string, unknown>): number | null => serverTimes.get(data) ?? null;
 
 export class ProviderError extends Error {
-  constructor(readonly stage: string, readonly reason: string, readonly status?: number, readonly retryAfterMs?: number) {
+  // detail 仅用于本地排错日志（HTTP 状态 + 服务端 error_code/error_description），
+  // 不参与错误分类，也不写进持久化状态；可能含服务端返回的提示文案故不对外暴露。
+  constructor(readonly stage: string, readonly reason: string, readonly status?: number, readonly retryAfterMs?: number, readonly detail?: string) {
     super(`${stage}: ${reason}`);
     this.name = "ProviderError";
   }
@@ -71,8 +73,13 @@ export async function requestJson(
   if (!response.ok || data.error || (typeof data.error_code === "number" && data.error_code !== 0)) {
     const reason = typeof data.error === "string" && permittedErrors.has(data.error)
       ? data.error : "provider-error";
-    // 不输出服务端 description、响应全文或请求参数，它们可能包含秘密。
-    throw new ProviderError(stage, reason, response.status, retryAfter(response.headers.get("retry-after")));
+    // detail 仅供本地日志排错：拼出 HTTP 状态 + 服务端 error/error_code/error_description。
+    // 绝不包含请求参数或 header（Authorization 等），避免泄漏秘密。
+    const parts = [`http=${response.status}`];
+    if (typeof data.error === "string") parts.push(`error=${data.error}`);
+    if (typeof data.error_code === "number") parts.push(`code=${data.error_code}`);
+    if (typeof data.error_description === "string") parts.push(`desc=${data.error_description}`);
+    throw new ProviderError(stage, reason, response.status, retryAfter(response.headers.get("retry-after")), parts.join(" "));
   }
   const remoteDate = response.headers.get("date");
   if (remoteDate && Number.isFinite(Date.parse(remoteDate))) serverTimes.set(data, Date.parse(remoteDate));

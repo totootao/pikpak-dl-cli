@@ -146,6 +146,13 @@ export class Store {
     if (retries >= 3n) this.finishScan(scan, false, "scan_retry_exhausted");
     else this.run("UPDATE scans SET retries=retries+1,cursor_json=? WHERE id=?", JSON.stringify({ retryAt: now + 1000 * 2 ** Number(retries) }), scan.id);
   }
+  // 增量扫描门控：该分享下是否还有已发现但尚未下载完成的文件。
+  // 完成/失败/需人工处理/已取消/文件级暂停都不算，避免门控永久卡住。
+  hasPendingFiles(accountId: string, shareId: string): boolean {
+    return !!this.get(`SELECT f.id FROM files f WHERE f.account_id=? AND f.share_id=? AND f.cancelled=0 AND f.paused=0
+      AND f.state IN ('discovered','ready','saving','awaiting_remote','downloading','verifying','publishing','reconciling','retry_wait','waiting_space')
+      LIMIT 1`, accountId, shareId);
+  }
   // exclude：已在下载池中的文件，不再重复调度。
   nextFile(accountId: string, now = Date.now(), exclude: string[] = []): FileRecord | null {
     const row = this.get<{ id: string }>(`SELECT f.id FROM files f JOIN shares s ON s.id=f.share_id WHERE f.account_id=? AND f.cancelled=0 AND s.cancelled=0

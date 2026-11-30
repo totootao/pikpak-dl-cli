@@ -19,7 +19,7 @@ import { scanBlockingPauses } from "../state/model";
 
 export type RuntimeEvent = { type: string; id?: string; reason?: string; count?: number; bytes?: bigint; size?: bigint };
 export type ActiveTarget = { fileId: string; shareId: string };
-export type EngineOptions = { tier?: Pick<AccountTier, "refresh" | "cap"> };
+export type EngineOptions = { tier?: Pick<AccountTier, "refresh" | "cap">; incrementalScan?: boolean };
 // 手动释放的预览：可释放的副本数、合计大小、其中未完成文件的副本数，以及释放后会删除的记录数（已完成或已取消的文件，没有文件的已取消分享各算一条）；
 // 不能释放时给出原因。
 export type ReleasePreview = { ok: true; copies: number; bytes: bigint; unfinished: number; removed: number } | { ok: false; reason: string };
@@ -64,8 +64,14 @@ export class Engine {
     private readonly filesystem: LocalFileSystem, private readonly report: (event: RuntimeEvent) => void = () => {},
     private readonly http?: DownloadTransport,
     wait?: (ms: number, signal?: AbortSignal) => Promise<void>, private readonly options: EngineOptions = {}) {
-    this.restore = new Restore(store, secrets, drive, wait); this.space = new SpaceManager(store, drive, wait);
+    const delay = wait ?? ((ms, signal) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    }));
+    this.wait = delay;
+    this.restore = new Restore(store, secrets, drive, delay); this.space = new SpaceManager(store, drive, delay);
   }
+  private readonly wait: (ms: number, signal?: AbortSignal) => Promise<void>;
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
     this.listeners.add(listener); return () => { this.listeners.delete(listener); };
   }
@@ -280,6 +286,17 @@ export class Engine {
     const halt = new AbortController(); this.scanHalt = halt;
     try { return await this.scanOnce(AbortSignal.any([signal, halt.signal])); } finally { this.scanHalt = null; }
   }
+  // 增量扫描专用：等待该分享已入库的文件全部下载完（或进入终态）再返回。
+  // 下载由 step 循环并行推进；这里仅轮询状态并让出事件循环，附超时兜底避免永久卡住。
+  private async awaitDownloads(shareId: string, signal: AbortSignal): Promise<void> {
+    const account = this.drive.accountId;
+    const deadline = Date.now() + 6 * 60 * 60 * 1000; // 6 小时兜底，避免异常文件占用扫描队列
+    while (!signal.aborted && !this.blocked && !this.store.paused(account) && !this.store.rateLimited(account)) {
+      if (!this.store.hasPendingFiles(account, shareId)) return;
+      if (Date.now() >= deadline) return;
+      await this.wait(1000, signal);
+    }
+  }
   private async scanOnce(signal: AbortSignal): Promise<boolean> {
     const account = this.drive.accountId, pause = this.store.paused(account);
     if (signal.aborted || this.blocked || (pause && scanBlockingPauses.includes(pause.reason)) || this.store.rateLimited(account)) return false;
@@ -287,14 +304,24 @@ export class Engine {
     if (!scan) return false;
     this.event({ type: "scanning", id: scan.shareId });
     try {
-      const result = await scanShare(this.store, this.secrets, this.drive.api, scan, signal);
-      this.event({ type: result.complete ? "scanned" : "scan_incomplete", id: scan.shareId, count: result.files });
+      const result = await scanShare(this.store, this.secrets, this.drive.api, scan, signal, this.options.incrementalScan === true);
+      if (result.yielded) {
+        // 增量扫描：本文件夹的文件已入库，先等它们下载完再扫下一个文件夹。
+        // 下载由独立的 step 循环并行消费，这里只做带超时的等待，避免忙循环。
+        await this.awaitDownloads(scan.shareId, signal);
+      }
+      // 增量扫描中每批返回的 complete=false 是正常的「还有后续目录」，不当成错误提示。
+      if (result.complete || !this.options.incrementalScan) {
+        this.event({ type: result.complete ? "scanned" : "scan_incomplete", id: scan.shareId, count: result.files });
+      }
     } catch (error) {
       if (signal.aborted) return false;
       if (error instanceof ShareScanError || (error instanceof AppError && error.code === "share_access_required")) {
         this.event({ type: "scan_waiting", id: scan.shareId, reason: error instanceof ShareScanError ? error.reason : "access_required" });
       } else if (error instanceof AppError && ["authorization_failed", "login_required", "credentials_unavailable", "account_mismatch"].includes(error.code)) this.pause("authentication");
       else if (error instanceof ProviderError) {
+        // 把服务端原始错误（http 状态 + error_code/description）打进运行日志，便于排错。
+        this.event({ type: "scan_error", id: scan.shareId, reason: error.detail ?? error.message });
         if (error.status === 429) this.store.rateLimit(account, error.retryAfterMs ?? 60000);
         this.store.scanRetry(scan);
       }

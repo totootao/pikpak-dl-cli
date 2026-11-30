@@ -35,9 +35,11 @@ const WEB_CLIENT = {
 
 // PikPak 会对「浏览器 UA + client_secret」返回 permission_denied，
 // 因此认证相关请求统一使用非浏览器 UA（与 AList 的 okhttp 行为一致）。
+// 固定的设备 ID：PikPak drive API 要求 X-Device-ID，且重启后保持不变，避免 token 被判为换设备。
+const DEVICE_ID = "57bef3c6-f361-4bc4-87cc-39c458ee7f5c";
 const apiTransport: Transport = (input, init) => fetch(input, {
   ...init,
-  headers: { "User-Agent": "okhttp/4.9.0", ...(init?.headers ?? {}) },
+  headers: { "User-Agent": "okhttp/4.9.0", "X-Device-ID": DEVICE_ID, ...(init?.headers ?? {}) },
 });
 
 const AUTH_BASE = "https://user.mypikpak.com";
@@ -249,6 +251,7 @@ export class WebRuntime {
       case "stopped": return "下载引擎已停止";
       case "received": return `已接收任务${id}`;
       case "scanning": return `正在扫描分享${id}`;
+      case "scan_error": return `扫描失败${id}：${event.reason ?? "未知错误"}`;
       case "saving": return `正在转存${id}`;
       case "downloading": return `正在下载${id}`;
       case "completed": return `文件完成${id}`;
@@ -271,10 +274,10 @@ export class WebRuntime {
     await mkdir(root, { recursive: true });
     const filesystem = systemFiles();
     const secrets = this.secrets;
-    const client = new PikpakClient(this.sessionManager, this.store);
+    const client = new PikpakClient(this.sessionManager, this.store, apiTransport);
     const drive = new Drive(client, account);
     const tier = new AccountTier(client, account, this.store);
-    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined, { tier });
+    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined, { tier, incrementalScan: true });
     const receiver = new IntakeReceiver(this.store, secrets, account, root);
     const session = new RuntimeSession(this.store, account, engine, receiver, dummyClipboard);
     // 关闭剪贴板监听：Web 只走手动提交。

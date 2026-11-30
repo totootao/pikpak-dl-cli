@@ -117,6 +117,28 @@ test("提取码错误时分享的扫描记为失败，原因为 pass_code_wrong"
   } finally { await f.close(); }
 });
 
+test("增量扫描：扫完一个文件夹先让出等下载，复用同一 scan 再扫子文件夹", async () => {
+  const f = await fixture();
+  try {
+    const api = fake((parent) => parent
+      ? { share_status: "OK", files: [file("nested")] }
+      : { share_status: "OK", files: [file("root"), { id: "folder", name: "目录", kind: "drive#folder" }] });
+    // 第一次增量扫描只入库根目录文件并让出，不进入子文件夹。
+    const first = await scanShare(f.store, f.secrets, api, f.scan, undefined, true);
+    expect(first.yielded).toBe(true);
+    expect(f.store.hasPendingFiles("account", f.share.id)).toBe(true);
+    expect(f.store.files("account").map(item => item.sourceId)).toEqual(["root"]);
+    // 模拟根目录文件已下载完成。
+    const db = new Database(f.path);
+    db.query("UPDATE files SET state='needs_attention' WHERE source_id='root'").run(); db.close();
+    expect(f.store.hasPendingFiles("account", f.share.id)).toBe(false);
+    // 复用仍为 active 的同一 scan 继续，扫到子文件夹里的文件。
+    const continued = scanShare(f.store, f.secrets, api, f.scan, undefined, true);
+    expect((await continued).complete).toBe(true);
+    expect(f.store.files("account").map(item => item.sourceId).sort()).toEqual(["nested", "root"]);
+  } finally { await f.close(); }
+});
+
 test("v1 升级前生成受保护备份，保留原任务且备份不能直接执行", async () => {
   const f = await fixture();
   try {

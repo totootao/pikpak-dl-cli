@@ -24,7 +24,9 @@ function fileSize(value: unknown): bigint | null {
   return null;
 }
 
-export async function scanShare(store: Store, secrets: SecretStore, api: Pick<PikpakClient, "request">, scan: Scan, signal?: AbortSignal): Promise<{ files: number; issues: number; complete: boolean }> {
+// incremental=true 时逐个目录扫描：每扫完一个目录就返回（complete=false 表示还有目录未扫），
+// 让调度器先把这批文件下载完再继续扫下一个目录，实现「扫描一个文件夹→下载→再扫下一个」。
+export async function scanShare(store: Store, secrets: SecretStore, api: Pick<PikpakClient, "request">, scan: Scan, signal?: AbortSignal, incremental = false): Promise<{ files: number; issues: number; complete: boolean; yielded?: boolean }> {
   const share = store.share(scan.accountId, scan.shareId);
   const init = signal ? { signal } : {};
   const interrupted = () => { if (signal?.aborted) throw new ShareScanError("interrupted"); };
@@ -67,6 +69,12 @@ export async function scanShare(store: Store, secrets: SecretStore, api: Pick<Pi
         page = typeof data.next_page_token === "string" ? data.next_page_token : "";
       } while (page);
       store.finishDirectory(scan, directory.remoteId);
+      // 增量模式：本目录的文件已入库。若还有未下载完的文件，先返回让下载循环消费这批；
+      // 下次 scan() 会复用同一 active scan，从 nextDirectory 继续扫下一个文件夹。
+      // 注意：仅当确实扫到了新文件才让出，避免空目录导致忙循环。
+      if (incremental && store.hasPendingFiles(scan.accountId, scan.shareId) && store.nextDirectory(scan)) {
+        return { files: store.scanFileCount(scan), issues: store.scanIssueCount(scan), complete: false, yielded: true };
+      }
     }
     const issues = store.scanIssueCount(scan);
     store.finishScan(scan, issues === 0, issues ? "unverifiable_entries" : null);
