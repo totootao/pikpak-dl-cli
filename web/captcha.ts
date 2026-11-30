@@ -39,6 +39,9 @@ export class CaptchaManager {
   private userId = "";
   private deviceId: string;
   private inflight: Promise<string> | null = null;
+  // 令牌版本号：每次成功签发 +1。并发请求检测到 code=9 时用它判断令牌是否已被别的请求刷新过，
+  // 避免每个请求各自 force refresh 造成链式 token 互相挤掉（刷新以上一个 token 为输入）。
+  private revision = 0;
   // action 用 AList 的 GetAction 规则：METHOD:/path。登录时用 GET:/drive/v1/files 预热。
   private readonly action: string;
 
@@ -49,6 +52,15 @@ export class CaptchaManager {
 
   setUserId(id: string): void { this.userId = id; }
   current(): string { return this.token; }
+  currentRevision(): number { return this.revision; }
+
+  // 检测 code=9 后调用：传入请求实际使用的令牌版本。
+  // 若令牌已被其他并发请求刷新（版本已前进），直接返回当前令牌，不再重复签发；
+  // 否则强制刷新。返回 { token, refreshed } 供调用方决定日志措辞。
+  async refreshIfStale(usedRevision: number): Promise<{ token: string; refreshed: boolean }> {
+    if (this.revision > usedRevision && this.token) return { token: this.token, refreshed: false };
+    return { token: await this.refresh(true), refreshed: true };
+  }
 
   // force=true 用于 code=9 之后强制重新签发（携带当前 token 作为链式输入）。
   async refresh(force = false): Promise<string> {
@@ -89,6 +101,7 @@ export class CaptchaManager {
       throw new Error(`captcha_init_failed: ${desc}`);
     }
     this.token = data.captcha_token;
+    this.revision += 1;
     return this.token;
   }
 }

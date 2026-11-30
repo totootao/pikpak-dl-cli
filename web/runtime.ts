@@ -53,6 +53,9 @@ const apiTransport: Transport = async (input, init) => {
     return fetch(input, { ...init, headers });
   };
   const isDrive = String(input).includes("api-drive.mypikpak.com");
+  // 记录本次请求实际使用的令牌版本。并发请求同时收到 code=9 时，只有第一个版本最新者真正刷新；
+  // 其余请求发现令牌版本已前进，直接用新令牌重放，避免链式 token 互相挤掉造成刷新风暴。
+  const usedRevision = captcha?.currentRevision() ?? 0;
   const first = await send();
   if (!isDrive || !captcha || first.status !== 400) return first;
   // 检测 captcha_invalid（error_code 9）：刷新 token 后用新 token 重放一次。
@@ -60,9 +63,14 @@ const apiTransport: Transport = async (input, init) => {
   try { body = (await first.clone().json()) as Record<string, unknown>; } catch { return first; }
   const code = body.error_code;
   if (code !== 9 && body.error !== "captcha_invalid") return first;
-  console.log("[captcha] code=9 令牌失效，刷新后重试");
-  await captcha.refresh(true);
-  return send();
+  const { token, refreshed } = await captcha.refreshIfStale(usedRevision);
+  console.log(refreshed ? "[captcha] code=9 令牌失效，刷新后重试" : `[captcha] 令牌已由并发请求刷新，直接用新令牌重放（rev=${usedRevision}→${captcha.currentRevision()}）`);
+  // 用刷新后的令牌重放：显式提供 token，避免 send() 再次读取已被其他请求更新的 current()。
+  const headers = new Headers(init?.headers ?? {});
+  if (!headers.has("User-Agent")) headers.set("User-Agent", "okhttp/4.9.0");
+  headers.set("X-Device-ID", DEVICE_ID);
+  headers.set("X-Captcha-Token", token);
+  return fetch(input, { ...init, headers });
 };
 
 const AUTH_BASE = "https://user.mypikpak.com";
@@ -303,6 +311,8 @@ export class WebRuntime {
       case "saving": return `正在转存${id}`;
       case "downloading": return `正在下载${id}`;
       case "completed": return `文件完成${id}`;
+      // 文件瞬时失败会反复重试，必须把失败原因打进日志，否则只有 "file_waiting" 无法定位卡点。
+      case "file_waiting": return `文件等待处理${id}，原因=${event.reason ?? "未知"}`;
       case "paused": return `已暂停：${event.reason}`;
       case "intake_issues": return "分享文本解析有问题，请检查链接与提取码";
       case "intake_failed": return `任务提交失败：${event.reason}`;

@@ -49,6 +49,33 @@ test("captcha refresh 携带 user_id/签名/链式 token，并缓存；force 时
   expect(seen[1]!.captcha_token).toBe("tok-1");
 });
 
+test("并发 code=9：令牌已被刷新时不重复签发，版本未变时才刷新", async () => {
+  let calls = 0;
+  const http: Transport = async () => new Response(JSON.stringify({ captcha_token: `tok-${++calls}` }), { status: 200 });
+  const mgr = new CaptchaManager(http, "a1b2c3d4e5f60718293a4b5c6d7e8f90");
+
+  const rev0 = mgr.currentRevision();
+  expect(rev0).toBe(0);
+
+  // 情形一：本请求用的令牌正是当前版本（rev0），收到 code=9 → 真正刷新。
+  const first = await mgr.refreshIfStale(rev0);
+  expect(first.refreshed).toBe(true);
+  expect(first.token).toBe("tok-1");
+  expect(mgr.currentRevision()).toBe(1);
+
+  // 情形二：另一个并发请求也拿着旧版本 rev0 收到 code=9 → 不重复刷新，直接复用新令牌。
+  const stale = await mgr.refreshIfStale(rev0);
+  expect(stale.refreshed).toBe(false);
+  expect(stale.token).toBe("tok-1");
+  expect(calls).toBe(1); // 关键：没有发生第二次 captcha/init 签发
+
+  // 情形三：本请求用的令牌已是当前版本（rev1），但仍收到 code=9 → 再次真正刷新。
+  const second = await mgr.refreshIfStale(1);
+  expect(second.refreshed).toBe(true);
+  expect(second.token).toBe("tok-2");
+  expect(calls).toBe(2);
+});
+
 test("captcha init 失败（需要人机验证 url）时抛出明确错误", async () => {
   const http: Transport = async () => new Response(JSON.stringify({ url: "https://verify.example/captcha" }), { status: 200 });
   const mgr = new CaptchaManager(http, "a1b2c3d4e5f60718293a4b5c6d7e8f90");

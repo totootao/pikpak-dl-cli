@@ -118,7 +118,8 @@ docker logs --tail 200 cloud-downloader     # 或 docker logs -f cloud-downloade
 - `invalid_grant` / `invalid refresh token`：refresh_token 已失效或已被轮换，只能重新登录取全新 token，或改用「账号登录」。
 - `quota: provider-error`：token **已通过验证**（refresh 与身份识别都成功），只是配额探测接口 `https://api-drive.mypikpak.com/drive/v1/about` 返回了错误。上层的 `requestJson` 为保护秘密会隐藏服务端描述，因此只显示笼统的 `provider-error`。新版已把该检查改为**非阻塞**（不阻止凭证保存），并把服务端原始响应（HTTP 状态 + 响应体）打印到日志，同时用 `okhttp` / 浏览器 UA / 带 `X-Device-ID` 三种请求头组合各探测一次。
 - 日志里常见：
-  - `code=9` / `captcha_invalid`（`Verification code is invalid`）：drive API 要求带有效的 `X-Captcha-Token`。新版已按 PikPak 网页的 Web 平台方案自动获取并注入该令牌（登录/启动后预热，失效时自动刷新重试）；若日志显示 `验证码令牌预热失败` 且含 `need verify` / `url`，说明该账号触发了人机验证，需先在浏览器登录一次解除，再重试；
+  - `code=9` / `captcha_invalid`（`Verification code is invalid`）：drive API 要求带有效的 `X-Captcha-Token`。新版已按 PikPak 网页的 Web 平台方案自动获取并注入该令牌（登录/启动后预热，失效时自动刷新重试）；若日志显示 `验证码令牌预热失败` 且含 `need verify` / `url`，说明该账号触发了人机验证，需先在浏览器登录一次解除，再重试。并发下载时多个请求可能同时收到 `code=9`：新版带令牌版本号协调，只有版本最新的请求真正刷新，其余直接用新令牌重放（日志显示 `令牌已由并发请求刷新，直接用新令牌重放`），避免刷新风暴。若只看到偶发一条 `code=9 令牌失效，刷新后重试` 属正常自愈；
+  - `file_waiting ... 原因=xxx`：文件瞬时失败后进入重试等待，`原因=` 后面就是失败码（`rate_limited` 限流 / `traffic_quota` 流量额度 / `remote_request_failed` 请求失败 / `network_failure` 断网 等）。重试 3 次仍失败会转为 `failed`，可点「重试」；
   - `invalid captcha_sign`（`Signature verification failed`）：captcha 签名校验失败。签名用 15 层 MD5 链，且 **device_id 必须是 32 位小写十六进制**——带横杠的 UUID 会导致签名不匹配。新版已自动把设备 ID 规范化为 32 hex；若仍出现，请确认用的是最新镜像；
   - `error_code 16` / `unauthenticated`：access_token 未被 drive 域接受，多为 token 过期或签发域不匹配；
   - `4126` / `AccessProhibited` / `PROHIBITED:CN:<IP>`：容器出口是机房 IP，被地区限制，需把 `HTTP_PROXY` / `HTTPS_PROXY` 指向住宅/家庭出口；
