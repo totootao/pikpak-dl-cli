@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -170,6 +170,30 @@ test.if(nativeFiles)("没有合法回收候选时等待，文件超过总容量�
     const file = f.store.files("account")[0]!; f.store.retry("account", file.id); f.state.limit = 20n;
     await f.engine.step(signal);
     expect(f.store.file("account", file.id).lastError).toBe("file_exceeds_cloud_capacity"); expect(f.state.deleted).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test.if(nativeFiles)("云盘空间不足被跳过的文件不创建 part 临时文件（不会全是 part）", async () => {
+  const f = await fixture(3); const signal = new AbortController().signal;
+  try {
+    f.state.usage = 60n; // 云盘已满，没有任何可回收候选
+    await f.engine.scan(signal);
+    // 反复调度：每个文件都会因空间不足被跳过并标记 waiting_space。
+    for (let i = 0; i < 12 && await f.engine.step(signal); i++) {}
+    // 关键：被跳过的文件从未开始下载，输出目录不应留下任何 .pikpak-part。
+    const leftovers: string[] = [];
+    const walk = async (dir: string) => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) await walk(path);
+        else if (entry.name.endsWith(".pikpak-part")) leftovers.push(path);
+      }
+    };
+    await walk(f.root);
+    expect(leftovers).toEqual([]);
+    const files = f.store.files("account");
+    expect(files.length).toBe(3);
+    expect(f.state.saves).toBe(0);
   } finally { await f.close(); }
 });
 

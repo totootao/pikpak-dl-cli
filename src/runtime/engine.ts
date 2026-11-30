@@ -469,7 +469,14 @@ export class Engine {
         }
         if (!copy && file.size > (await this.drive.quota(signal)).limit) { this.store.fileError(account, file.id, "file_exceeds_cloud_capacity"); return true; }
         workspace = await this.local(file);
-        const remaining = await remainingBytes(this.store, account, file, workspace, signal);
+        // 本地空间预检不应提前创建 .pikpak-part 临时文件：
+        // 全新文件（尚无 part 身份）直接用 file.size 估算剩余量；只有真正开始下载时 download() 才创建 part。
+        // 否则云盘空间不足(waiting_space)时调度器会快速遍历所有文件，为每个文件留下一个 0 字节 part，
+        // 表现就是下载目录“全是 part”却没有任何成品。已有 part 的续传文件照旧调用 remainingBytes 校验断点。
+        const deliveryForCheck = this.store.delivery(account, file.id);
+        const remaining = deliveryForCheck?.identity == null
+          ? file.size
+          : await remainingBytes(this.store, account, file, workspace, signal);
         if (await workspace.freeBytes() < remaining + 1048576n) { this.pause("local_space", file.id); return false; }
         if (!copy) {
           this.event({ type: "saving", id: file.id });
