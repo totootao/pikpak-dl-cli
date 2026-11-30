@@ -166,6 +166,17 @@ export class Store {
       ORDER BY CASE WHEN f.state IN ('publishing','reconciling') THEN 0 ELSE 1 END,f.rowid LIMIT 1`, accountId, now, JSON.stringify(exclude));
     return row ? this.file(accountId, row.id) : null;
   }
+  // 省空间串行模式专用：与 nextFile 同为队列队首，但不跳过 retry_wait 退避中的文件。
+  // 串行语义要求当前文件断点续传成功后才轮到下一个；若像 nextFile 那样跳过退避文件，
+  // 网络失败后就会在多个文件间来回切换、谁都下不完。返回的文件若处于退避，由调度方原地等待。
+  nextSerialFile(accountId: string, exclude: string[] = []): FileRecord | null {
+    const row = this.get<{ id: string }>(`SELECT f.id FROM files f JOIN shares s ON s.id=f.share_id WHERE f.account_id=? AND f.cancelled=0 AND s.cancelled=0
+      AND f.paused=0 AND s.paused=0
+      AND f.state IN ('discovered','ready','saving','awaiting_remote','downloading','verifying','publishing','reconciling','retry_wait','waiting_space')
+      AND f.id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY CASE WHEN f.state IN ('publishing','reconciling') THEN 0 ELSE 1 END,f.rowid LIMIT 1`, accountId, JSON.stringify(exclude));
+    return row ? this.file(accountId, row.id) : null;
+  }
   // 预先转存（presave-on-intake 决策 1）：队列顺序中第一个尚无云端副本、也没有已发出转存的文件。
   // 等待云端空间的文件不看重试时间（空间由预先转存自己判断）；稍后重试的文件等到重试时间。
   nextPresave(accountId: string, now = Date.now(), exclude: string[] = []): FileRecord | null {
@@ -363,15 +374,27 @@ export class Store {
       this.run("UPDATE files SET state=? WHERE id=?", next, fileId);
     });
   }
-  transientFailure(accountId: string, fileId: string, reason: string, now = Date.now()): void {
+  // 瞬时失败后退避重试。persistent（省空间串行模式用）：网络类失败不因次数耗尽转 failed，
+  // 而是封顶重试次数与退避时间、停在 retry_wait 持续重试——串行模式必须等当前文件真正下载成功
+  // 才处理下一个，否则会在多个失败文件间来回切换、谁都下不完。永久性错误不走这里，仍会 failed。
+  transientFailure(accountId: string, fileId: string, reason: string, now = Date.now(), persistent = false): void {
     if (!/^[a-z_]{1,64}$/.test(reason)) throw new AppError("invalid_input");
     this.transaction(() => {
       const file = this.file(accountId, fileId);
       if (!["ready", "downloading", "verifying", "awaiting_remote", "retry_wait"].includes(file.state)) throw new AppError("invalid_transition");
-      const next = file.retries >= 3n ? "failed" : "retry_wait";
-      this.run("UPDATE files SET state=?,retries=?,retry_at=?,last_error=? WHERE id=?", next, file.retries < 3n ? file.retries + 1n : 3n,
-        next === "failed" ? null : BigInt(now + 1000 * 2 ** Number(file.retries)), reason, fileId);
+      const exhausted = !persistent && file.retries >= 3n;
+      const next = exhausted ? "failed" : "retry_wait";
+      const retries = exhausted ? 3n : persistent ? (file.retries < 3n ? file.retries + 1n : 4n) : file.retries + 1n;
+      const exponent = Number(persistent ? (file.retries < 4n ? file.retries : 4n) : file.retries);
+      const delay = persistent ? Math.min(1000 * 2 ** exponent, 30000) : 1000 * 2 ** exponent;
+      this.run("UPDATE files SET state=?,retries=?,retry_at=?,last_error=? WHERE id=?", next, retries,
+        next === "failed" ? null : BigInt(now + delay), reason, fileId);
     });
+  }
+  // 串行锚定用：读取文件当前的重试到期时间（毫秒时间戳），没有设置时为 0。
+  retryAt(accountId: string, fileId: string): number {
+    const row = this.get<{ retry_at: number | null }>("SELECT retry_at FROM files WHERE id=? AND account_id=?", fileId, accountId);
+    return Number(row?.retry_at ?? 0);
   }
   beginOperation(accountId: string, fileId: string, kind: "restore" | "delete" | "publish", payload: OperationPayload = {}): string {
     return this.transaction(() => {

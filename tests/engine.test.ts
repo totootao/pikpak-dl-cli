@@ -406,3 +406,51 @@ test("默认模式保持并发度与预转存行为（serialSave 关闭时无回
     expect(f.state.saves).toBeGreaterThan(0); // 默认模式仍会预转存
   } finally { await f.close(); }
 });
+
+test("省空间串行模式：队首失败后原地重试的选择与持久重试语义", async () => {
+  const f = await fixture(3, [40, 40, 40], { serialSave: true });
+  try {
+    const signal = new AbortController().signal;
+    await f.engine.scan(signal);
+    const head = f.store.nextSerialFile("account")!;
+    expect(head).not.toBeNull();
+
+    // 队首网络失败：记为 retry_wait，退避到很远的未来。
+    f.store.transition("account", head.id, "ready");
+    f.store.transientFailure("account", head.id, "network_failure", Date.now(), true);
+
+    // 普通 nextFile 会跳过退避中的队首、选中后面的文件——这正是原先交织切换的根因。
+    const normal = f.store.nextFile("account", Date.now());
+    expect(normal).not.toBeNull();
+    expect(normal!.id).not.toBe(head.id);
+    // 串行 nextSerialFile 始终锁定队首，不把名额让给后面的文件。
+    expect(f.store.nextSerialFile("account")?.id).toBe(head.id);
+
+    // 持久重试：反复失败只累加到封顶、停在 retry_wait，不转 failed。
+    expect(f.store.retryAt("account", head.id)).toBeGreaterThan(Date.now());
+    for (let i = 0; i < 10; i++) {
+      f.store.transition("account", head.id, "ready");
+      f.store.transientFailure("account", head.id, "network_failure", Date.now(), true);
+    }
+    expect(f.store.file("account", head.id).state).toBe("retry_wait");
+    expect(f.store.file("account", head.id).retries).toBe(4n);
+    expect(f.store.nextSerialFile("account")?.id).toBe(head.id);
+  } finally { await f.close(); }
+});
+
+test("普通模式网络失败仍耗尽转 failed，串行持久模式不耗尽", async () => {
+  const f = await fixture(3, [40, 40, 40]);
+  try {
+    const signal = new AbortController().signal;
+    await f.engine.scan(signal);
+    const head = f.store.nextSerialFile("account")!;
+    f.store.transition("account", head.id, "ready");
+    // 普通模式（persistent=false）：重试预算耗尽后转 failed。
+    for (let i = 0; i < 10 && f.store.file("account", head.id).state !== "failed"; i++) {
+      if (f.store.file("account", head.id).state === "retry_wait") f.store.transition("account", head.id, "ready");
+      f.store.transientFailure("account", head.id, "network_failure", Date.now(), false);
+    }
+    expect(f.store.file("account", head.id).state).toBe("failed");
+    expect(f.store.nextSerialFile("account")?.id).not.toBe(head.id);
+  } finally { await f.close(); }
+});

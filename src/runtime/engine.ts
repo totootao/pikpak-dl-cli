@@ -430,8 +430,19 @@ export class Engine {
     await this.options.tier?.refresh(signal);
     const capacity = this.capacity();
     if (this.pool.size >= capacity) return false;
-    let file = this.store.nextFile(account, Date.now(), [...this.pool.keys(), ...this.releasing]);
+    // 省空间串行模式：用 nextSerialFile 始终锁定队首文件，包括处于 retry_wait 退避期的失败文件。
+    // 普通 nextFile 会跳过 retry_at 未到的文件，导致网络失败后在多个文件间来回切换、谁都下不完。
+    // 串行模式必须等当前文件断点续传成功后才轮到下一个，故失败文件留在队首并原地等待重试。
+    const serial = this.options.serialSave === true;
+    let file = serial
+      ? this.store.nextSerialFile(account, [...this.pool.keys(), ...this.releasing])
+      : this.store.nextFile(account, Date.now(), [...this.pool.keys(), ...this.releasing]);
     if (!file) return false;
+    // 退避期未到：原地等待到重试时刻，返回让会话再次调度；不把名额让给后面的文件。
+    if (serial && file.state === "retry_wait") {
+      const delay = this.store.retryAt(account, file.id) - Date.now();
+      if (delay > 0) { await this.wait(Math.min(delay, 30000), signal); return !signal.aborted; }
+    }
     // 下一个文件正在预先转存：等它结束后重新选择，下载顺序与队列一致（presave-on-intake 决策 3）。
     if (this.presaveTarget?.fileId === file.id) { await Promise.race([this.presaveDone?.catch(() => {}), aborted(signal)]); return !signal.aborted; }
     this.stepFile = file.id;
@@ -568,12 +579,15 @@ export class Engine {
       this.store.fileError(account, file.id, "version_changed"); this.store.requestRescan(account, file.shareId);
     } else if (current.state === "publishing" || error instanceof AppError || (error instanceof ProviderError && error.status === 404)) this.store.fileError(account, file.id, "needs_reconciliation", true);
     else if (error instanceof DownloadError || error instanceof ProviderError) {
+      // 省空间串行模式：网络抖动等瞬时错误用持久重试，不因次数耗尽转 failed——
+      // 串行语义要求当前文件断点续传成功后才轮到下一个，提前 failed 会让失败文件被跳过。
+      const persistent = this.options.serialSave === true;
       if ((error instanceof DownloadError && error.code === "traffic_quota") || (error instanceof ProviderError && (error.status === 402 || ["download_quota_exceeded", "download_traffic_not_enough", "download_flow_not_enough", "traffic_limit_exceeded"].includes(error.reason)))) this.pause("traffic_quota", file.id);
       else if ((error instanceof DownloadError && error.code === "rate_limited") || (error instanceof ProviderError && error.status === 429)) {
         // 账号限流同样对所有在途文件生效。
-        this.store.rateLimit(account, error.retryAfterMs ?? 60000); this.store.transientFailure(account, file.id, "rate_limited"); this.haltPool(file.id);
+        this.store.rateLimit(account, error.retryAfterMs ?? 60000); this.store.transientFailure(account, file.id, "rate_limited", Date.now(), persistent); this.haltPool(file.id);
       }
-      else this.store.transientFailure(account, file.id, error instanceof DownloadError ? error.code : "remote_request_failed");
+      else this.store.transientFailure(account, file.id, error instanceof DownloadError ? error.code : "remote_request_failed", Date.now(), persistent);
     } else if (code?.startsWith("SQLITE_")) this.pause("database");
     else this.store.fileError(account, file.id, "local_operation_failed", true);
     this.event({ type: "file_waiting", id: file.id, reason: this.store.file(account, file.id).lastError ?? "paused" }); return true;
