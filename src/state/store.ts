@@ -260,7 +260,12 @@ export class Store {
       this.run(`INSERT INTO shares(id,account_id,remote_id,output_root,secret_ref,created_at) VALUES(?,?,?,?,?,?)
         ON CONFLICT(account_id,remote_id) DO UPDATE SET secret_ref=excluded.secret_ref,
           requested_revision=shares.requested_revision+1,
-          scan_status=CASE WHEN shares.scan_status='active' THEN 'active' ELSE 'pending' END,last_error=NULL`,
+          scan_status=CASE WHEN shares.scan_status='active' THEN 'active' ELSE 'pending' END,last_error=NULL,
+          cancelled=CASE WHEN EXISTS(
+            SELECT 1 FROM operations o WHERE o.account_id=shares.account_id AND o.status<>'confirmed'
+              AND o.file_id IN (SELECT f.id FROM files f WHERE f.share_id=shares.id)
+          ) THEN 1 ELSE 0 END,
+          paused=0`,
       identifier("s"), accountId, remoteId, outputRoot, secretRef, timestamp());
       const row = this.get<{ id: string }>("SELECT id FROM shares WHERE account_id=? AND remote_id=?", accountId, remoteId)!;
       this.run("UPDATE files SET state='ready',last_error=NULL WHERE share_id=? AND cancelled=0 AND state IN ('failed','needs_attention') AND last_error='access_required'", row.id);
@@ -485,6 +490,35 @@ export class Store {
       for (const table of ["scans", "directories", "name_reservations"]) this.run(`DELETE FROM ${table} WHERE share_id=?`, shareId);
       this.run("DELETE FROM shares WHERE id=?", shareId);
       return secretRef;
+    });
+  }
+  // Web「删除任务」：无条件移除一个分享及其全部本地记录（完成后/已取消/失败均可）。
+  // 只删本地任务库记录，不触碰云盘副本和已下载文件；删除顺序遵循外键（子表先于父表）。
+  // 返回分享访问资料引用，供调用方在确认无其他引用后回收。
+  deleteShare(accountId: string, shareId: string): string | null {
+    const share = this.share(accountId, shareId);
+    return this.transaction(() => {
+      const files = "SELECT id FROM files WHERE share_id=?", scans = "SELECT id FROM scans WHERE share_id=?";
+      const ops = "SELECT id FROM operations WHERE file_id IN (SELECT id FROM files WHERE share_id=?)";
+      const copies = "SELECT id FROM copies WHERE operation_id IN (SELECT id FROM operations WHERE file_id IN (SELECT id FROM files WHERE share_id=?))";
+      // 扫描中间产物（引用 scans / files）。
+      for (const table of ["scan_directories", "scan_pages", "scan_issues", "scan_files"]) this.run(`DELETE FROM ${table} WHERE scan_id IN (${scans})`, shareId);
+      this.run(`DELETE FROM scan_files WHERE file_id IN (${files})`, shareId);
+      // 副本引用与副本（副本由 operations 产生，须先于 operations 删除）。
+      this.run(`DELETE FROM copy_references WHERE file_id IN (${files})`, shareId);
+      this.run(`DELETE FROM copy_references WHERE copy_id IN (${copies})`, shareId);
+      this.run(`DELETE FROM copies WHERE id IN (${copies})`, shareId);
+      // 操作、投递记录、任务级暂停、文件名预约。
+      this.run(`DELETE FROM operations WHERE id IN (${ops})`, shareId);
+      this.run(`DELETE FROM deliveries WHERE file_id IN (${files})`, shareId);
+      this.run(`DELETE FROM pauses WHERE file_id IN (${files})`, shareId);
+      this.run(`DELETE FROM name_reservations WHERE share_id=?`, shareId);
+      this.run(`DELETE FROM directories WHERE share_id=?`, shareId);
+      // 文件、扫描、分享本体。
+      this.run(`DELETE FROM files WHERE id IN (${files})`, shareId);
+      this.run(`DELETE FROM scans WHERE share_id=?`, shareId);
+      this.run(`DELETE FROM shares WHERE id=? AND account_id=?`, shareId, accountId);
+      return share.secretRef;
     });
   }
   // 副本已发出删除（deleting）或已确认不在云盘中（deleted）：引用它的未完成文件改回就绪、保留断点，下次执行时重新转存。

@@ -197,6 +197,9 @@ export async function createServer(options: ServerOptions) {
       if (method === "POST" && url.searchParams.get("action") === "retry") {
         await runtime.retry(id); return json({ ok: true });
       }
+      if (method === "POST" && url.searchParams.get("action") === "cancel") {
+        await runtime.cancelJob(id); return json({ ok: true });
+      }
       if (method === "DELETE") {
         await runtime.deleteJob(id); return json({ ok: true });
       }

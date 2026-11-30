@@ -344,3 +344,36 @@ test("单项暂停：暂停文件与分享、调度跳过暂停项、继续分�
   expect(f.store.fileViews("account-a", f.share.id).find(view => view.id === second.id)?.paused).toBe(false);
 });
 
+test("重复接收已取消的分享会清除取消与暂停标记，任务重新可扫描", () => {
+  const f = fixture();
+  f.store.cancel("account-a", f.share.id);
+  f.store.pauseTask("account-a", f.share.id);
+  expect(f.store.share("account-a", f.share.id).cancelled).toBe(true);
+  expect(f.store.shareViews("account-a")[0]?.paused).toBe(true);
+  // 再次添加同一分享（Web 里重复提交链接）：冲突更新应重置 cancelled/paused，且请求新扫描。
+  const again = f.store.accept("account-a", "synthetic-share", "/fixed-output", "secret-two");
+  expect(again.id).toBe(f.share.id);
+  expect(again.cancelled).toBe(false);
+  expect(f.store.shareViews("account-a").find(view => view.id === f.share.id)?.paused).toBe(false);
+  expect(again.requestedRevision).toBe(2n);
+  expect(f.store.nextScan("account-a")?.shareId).toBe(f.share.id);
+});
+
+test("deleteShare 级联移除分享及其文件，不触碰另一账号或另一分享", () => {
+  const f = fixture();
+  const other = f.store.accept("account-b", "synthetic-share", "/b-output", "secret-b");
+  const scanB = f.store.claimScan("account-b", other.id)!;
+  f.store.mergeFile(scanB, { sourceId: "b", gcid: "c".repeat(40), size: 3n, relativePath: "b.bin" });
+  const ref = f.store.deleteShare("account-a", f.share.id);
+  expect(ref).toBe("secret-one");
+  expect(f.store.findShare("account-a", "synthetic-share")).toBe(null);
+  expect(f.store.files("account-a", f.share.id)).toEqual([]);
+  // 另一账号的同名远端分享仍在，文件也未受影响。
+  expect(f.store.findShare("account-b", "synthetic-share")?.id).toBe(other.id);
+  expect(f.store.files("account-b", other.id)).toHaveLength(1);
+  expect(() => f.store.deleteShare("account-b", f.share.id)).toThrow();
+  // 重开后仍然干净（持久化生效）。
+  const reopened = f.reopen();
+  expect(reopened.findShare("account-a", "synthetic-share")).toBe(null);
+});
+

@@ -17,11 +17,22 @@ const serverTimes = new WeakMap<object, number>();
 export const serverTime = (data: Record<string, unknown>): number | null => serverTimes.get(data) ?? null;
 
 export class ProviderError extends Error {
+  readonly stage: string;
+  readonly reason: string;
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+  readonly detail?: string;
   // detail 仅用于本地排错日志（HTTP 状态 + 服务端 error_code/error_description），
-  // 不参与错误分类，也不写进持久化状态；可能含服务端返回的提示文案故不对外暴露。
-  constructor(readonly stage: string, readonly reason: string, readonly status?: number, readonly retryAfterMs?: number, readonly detail?: string) {
+  // 不参与错误分类，也不写进持久化状态；可能含服务端回显的秘密，故设为不可枚举：
+  // error.detail 仍可直接读取供日志使用，但 JSON.stringify(error) / String(error) 不会泄露它。
+  constructor(stage: string, reason: string, status?: number, retryAfterMs?: number, detail?: string) {
     super(`${stage}: ${reason}`);
     this.name = "ProviderError";
+    this.stage = stage;
+    this.reason = reason;
+    if (status !== undefined) this.status = status;
+    if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
+    Object.defineProperty(this, "detail", { value: detail, enumerable: false, writable: false, configurable: true });
   }
 }
 export function retryAfter(value: string | null, now = Date.now()): number | undefined {

@@ -94,7 +94,8 @@ async function loadJobs() {
       <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
       <div class="job-actions">
         ${j.state === 'failed' ? `<button onclick="jobAction('${j.id}','retry')">重试</button>` : ''}
-        ${['completed','cancelled','failed'].includes(j.state) ? `<button onclick="jobAction('${j.id}','cancel')">清除</button>` : `<button onclick="jobAction('${j.id}','cancel')">取消</button>`}
+        ${!['completed','cancelled','failed'].includes(j.state) ? `<button onclick="jobAction('${j.id}','cancel')">取消</button>` : ''}
+        <button class="btn-danger" onclick="jobAction('${j.id}','delete')">删除</button>
       </div>
       ${j.reason ? `<div class="job-reason">${escapeHtml(j.reason)}</div>` : ''}
     </div>`;
@@ -104,8 +105,14 @@ async function loadJobs() {
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
 
 async function jobAction(id, action) {
-  if (action === 'retry') { await api(`/api/jobs/${encodeURIComponent(id)}?action=retry`, { method: 'POST' }); toast('已重试'); }
-  else { await api(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('已提交取消'); }
+  if (action === 'retry') {
+    await api(`/api/jobs/${encodeURIComponent(id)}?action=retry`, { method: 'POST' }); toast('已重试');
+  } else if (action === 'cancel') {
+    await api(`/api/jobs/${encodeURIComponent(id)}?action=cancel`, { method: 'POST' }); toast('已取消');
+  } else if (action === 'delete') {
+    if (!confirm('确定删除这个任务？将从列表移除（不会删除云盘和已下载的文件）。')) return;
+    await api(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('已删除任务');
+  }
   loadJobs();
 }
 

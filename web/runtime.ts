@@ -411,6 +411,14 @@ export class WebRuntime {
 
   // 取消 / 重试 / 删除任务。
   async cancel(id: string): Promise<void> { if (this.session) await this.session.command({ kind: "cancel", id }); }
+  // 取消任务（仅打取消标记，保留记录，可重试/重新添加）。
+  async cancelJob(id: string): Promise<void> {
+    if (this.session) await this.session.command({ kind: "cancel", id });
+    else {
+      const account = this.store?.config("active_account");
+      if (account) this.store.cancel(account, id);
+    }
+  }
   async retry(id: string): Promise<void> {
     console.log(`[retry] 收到重试请求 id=${id} session=${this.session ? "有" : "无"}`);
     if (!this.session && this.credentialsReady()) {
@@ -423,8 +431,18 @@ export class WebRuntime {
     console.log(`[retry] 完成后状态 status=${s.status} total=${s.total} reason=${s.reason ?? "none"}`);
   }
   async deleteJob(id: string): Promise<void> {
-    // 任务库没有删除分享记录的方法；用取消标记替代，避免误删仍在下载的文件。
-    await this.cancel(id);
+    const account = this.store?.config("active_account");
+    if (!account) return;
+    // 先取消在途任务，停止下载/扫描，避免删除后引擎又写回记录。
+    if (this.session) await this.session.command({ kind: "cancel", id });
+    else this.store.cancel(account, id);
+    // 级联删除本地任务记录（不动云盘副本与已下载文件）。
+    const reference = this.store.deleteShare(account, id);
+    if (reference) {
+      const { collectShareAccess } = await import("../src/auth/share-access");
+      await collectShareAccess(this.store, this.secrets, reference).catch(() => false);
+    }
+    console.log(`[delete] 已删除任务 ${id}`);
   }
 
   account(): { id: string; name: string | null; email: string | null } | null {

@@ -91,6 +91,7 @@ textarea:focus, input:focus { outline: none; border-color: var(--accent); }
 .job-actions { display: flex; gap: 8px; margin-top: 10px; }
 .job-actions button { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 4px 12px; font-size: 12px; }
 .job-actions button:hover { color: var(--text); border-color: var(--accent); }
+.job-actions button.btn-danger:hover { color: #ff6b6b; border-color: #ff6b6b; }
 .job-reason { color: var(--warn); font-size: 12px; margin-top: 8px; }
 
 /* 日志 */
