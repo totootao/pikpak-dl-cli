@@ -1,6 +1,7 @@
 export type ShareInput = { shareId: string; passCode: string };
 export type ParseResult = { shares: ShareInput[]; issues: Array<"input_too_large" | "ambiguous_code" | "unsupported_link"> };
-type Link = { start: number; end: number; raw: string; shareId: string; codes: string[] };
+// embedded：PikPak 现行分享链接把提取码直接拼在路径里（/s/<shareId>/<passCode>）。
+type Link = { start: number; end: number; raw: string; shareId: string; codes: string[]; embedded: string | null };
 const trimPresentation = (value: string) => value.replace(/[，。；、）】》」\]),.;!！？?]+$/u, "");
 
 // 提取码的标注（support-multilingual-share-text 决策 1）：PikPak 网页版与 Android 应用各语言复制文本里的写法，
@@ -56,6 +57,8 @@ function codes(input: string): string[] {
   return found;
 }
 const urls = /https?:\/\/[^\s<>"'，。；、（）【】《》「」『』]+/gi;
+// 官方现行分享链接把提取码拼在路径里（/s/<shareId>/<passCode>），这类链接自带码，不应借用相邻块的码。
+const EMBEDDED_LINK = /https?:\/\/mypikpak\.com\/s\/[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}/i;
 // 官方复制的分享文本以空行隔开链接与提取码；只含码的块并入紧邻的、尚无任何码的链接块，其余块仍互相隔离。
 function blocks(text: string): string[] {
   const result: string[] = [];
@@ -63,7 +66,8 @@ function blocks(text: string): string[] {
     if (!block.trim()) continue;
     const previous = result.at(-1);
     if (previous !== undefined && !/https?:\/\//i.test(block) && codes(block).length && /https?:\/\//i.test(previous)
-      && !codes(previous.replace(urls, " ")).length && !/https?:\/\/\S*[?&](?:pwd|password|passcode|pass_code)=/i.test(previous)) {
+      && !codes(previous.replace(urls, " ")).length && !/https?:\/\/\S*[?&](?:pwd|password|passcode|pass_code)=/i.test(previous)
+      && !EMBEDDED_LINK.test(previous)) {
       result[result.length - 1] = `${previous}\n${block}`;
     } else result.push(block);
   }
@@ -72,6 +76,19 @@ function blocks(text: string): string[] {
 function uniqueCode(values: string[]): string | null {
   const unique = [...new Set(values.filter(Boolean))];
   return unique.length <= 1 && unique.every(value => /^[A-Za-z0-9]{1,32}$/.test(value)) ? unique[0] ?? "" : null;
+}
+
+// 官方现行分享链接把提取码直接拼在路径第二段（/s/<shareId>/<passCode>），
+// 该码可含 - 与 _，不能用只接受字母数字的 uniqueCode 校验。
+// 链接自带码优先；文本/查询参数里若另有不同的码，按「矛盾不猜测」报歧义。
+const EMBEDDED_OK = /^[A-Za-z0-9_-]{1,128}$/;
+function decideCode(link: Link, textCodes: string[]): string | null {
+  const others = [...link.codes, ...textCodes].filter(Boolean);
+  if (link.embedded !== null) {
+    if (!EMBEDDED_OK.test(link.embedded)) return null;
+    return others.every(value => value === link.embedded) ? link.embedded : null;
+  }
+  return uniqueCode(others);
 }
 
 // 单独一行的提取码（fix-share-pass-code-waiting 决策 1）：去掉空白行后只剩一行链接与一行字母数字时，
@@ -93,13 +110,14 @@ export function parseShares(input: string): ParseResult {
       const raw = trimPresentation(match[0]);
       let url: URL;
       try { url = new URL(raw); } catch { continue; }
-      const path = /^\/s\/([A-Za-z0-9_-]{1,128})\/?$/.exec(url.pathname);
+      // 官方现行格式：/s/<shareId>/<passCode>，第二段即提取码（可含 - 与 _）；旧格式 /s/<shareId> 仍兼容。
+      const path = /^\/s\/([A-Za-z0-9_-]{1,128})(?:\/([A-Za-z0-9_-]{1,128}))?\/?$/.exec(url.pathname);
       if (url.origin !== "https://mypikpak.com" || url.username || url.password || !path?.[1]) {
         if (url.hostname === "mypikpak.com") result.issues.push("unsupported_link");
         continue;
       }
       const queryCodes = ["pwd", "password", "passcode", "pass_code"].flatMap(key => url.searchParams.getAll(key));
-      links.push({ start: match.index, end: match.index + match[0].length, raw: match[0], shareId: path[1], codes: queryCodes });
+      links.push({ start: match.index, end: match.index + match[0].length, raw: match[0], shareId: path[1], codes: queryCodes, embedded: path[2] ?? null });
     }
     if (!links.length) continue;
     const withoutUrls = block.replace(/https?:\/\/[^\s<>"'，。；、（）【】《》「」『』]+/gi, " ");
@@ -108,7 +126,7 @@ export function parseShares(input: string): ParseResult {
     }
     if (links.length === 1) {
       const link = links[0]!;
-      const passCode = uniqueCode([...link.codes, ...codes(withoutUrls)]);
+      const passCode = decideCode(link, codes(withoutUrls));
       if (passCode === null) result.issues.push("ambiguous_code");
       else result.shares.push({ shareId: link.shareId, passCode });
       continue;
@@ -127,11 +145,11 @@ export function parseShares(input: string): ParseResult {
     });
     const codesOutsideLinkLines = lines.some(line => !/https?:\/\//i.test(line) && codes(line).length > 0);
     const linePairs = ownLineCodes.every(value => value !== null) && !codesOutsideLinkLines;
-    if (externalCodes.length && !linePairs && (prefixCodes.length || segments.some((values, index) => !values.length && !links[index]!.codes.length))) {
+    if (externalCodes.length && !linePairs && (prefixCodes.length || segments.some((values, index) => !values.length && !links[index]!.codes.length && !links[index]!.embedded))) {
       result.issues.push("ambiguous_code"); continue;
     }
     const paired = links.map((link, index) => ({ shareId: link.shareId,
-      passCode: uniqueCode([...link.codes, ...(linePairs ? ownLineCodes[index]! : segments[index]!)]) }));
+      passCode: decideCode(link, linePairs ? ownLineCodes[index]! : segments[index]!) }));
     if (paired.some(value => value.passCode === null)) { result.issues.push("ambiguous_code"); continue; }
     for (const item of paired) result.shares.push({ shareId: item.shareId, passCode: item.passCode! });
   }

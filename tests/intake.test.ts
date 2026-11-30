@@ -19,6 +19,22 @@ test("完整文本、无码和码先于链接；独立码与相似域名不接�
   expect(parseShares("https://mypikpak.com/drive/synthetic").shares).toHaveLength(0);
 });
 
+test("官方两段式链接（提取码拼在路径里）可接收，且与旧格式一致", () => {
+  const embedded = "https://mypikpak.com/s/VP72HcOgF6LNQ99HoW5rYheho2/AAO7NyohPeAIZa6X-9QwDw-Co2_VP1";
+  // 单条两段式链接：直接取路径第二段作为提取码（含 - 与 _）。
+  expect(parseShares(embedded).shares).toEqual([{ shareId: "VP72HcOgF6LNQ99HoW5rYheho2", passCode: "AAO7NyohPeAIZa6X-9QwDw-Co2_VP1" }]);
+  // 尾部斜杠、显式标注与自带码一致、参数码一致，都应通过。
+  expect(parseShares(`${embedded}/`).shares[0]?.passCode).toBe("AAO7NyohPeAIZa6X-9QwDw-Co2_VP1");
+  expect(parseShares(`${embedded}\n提取码：AAO7NyohPeAIZa6X-9QwDw-Co2_VP1`).shares).toHaveLength(1);
+  // 链接自带码与文本标注的码矛盾时不猜测。
+  expect(parseShares(`${embedded}\n提取码：different`).issues).toContain("ambiguous_code");
+  // 旧格式仍兼容。
+  expect(parseShares("https://mypikpak.com/s/VP72HcOgF6LNQ99HoW5rYheho2\n提取码：abcd").shares)
+    .toEqual([{ shareId: "VP72HcOgF6LNQ99HoW5rYheho2", passCode: "abcd" }]);
+  // 相似域名、伪造路径仍拒绝。
+  expect(parseShares("https://mypikpak.com.evil/s/id/CODE").shares).toHaveLength(0);
+});
+
 test("多链接明确配对可接收，歧义和互相矛盾的码不猜测", () => {
   const expected = [{ shareId: "synthetic-one", passCode: "demo" }, { shareId: "synthetic-two", passCode: "test" }];
   expect(parseShares(`${first} 密码 demo\n${second} 密码 test`).shares).toEqual(expected);

@@ -51,7 +51,8 @@ export class IntakeReceiver {
   // 界面中为选中的分享补填提取码（fix-share-pass-code-waiting 决策 4）：目标由用户明确指定，按重新复制完整文本处理。
   async receivePassCode(id: string, passCode: string): Promise<IntakeResult> {
     const value = passCode.normalize("NFKC").trim();
-    if (!/^[A-Za-z0-9]{1,32}$/.test(value)) throw new AppError("invalid_input");
+    // 官方现行分享链接的提取码可含 - 与 _（如 /s/<id>/AAO7...-...），补填时同样放行。
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new AppError("invalid_input");
     const share = this.store.share(this.accountId, id);
     try {
       await acceptShare(this.store, this.secrets, { accountId: this.accountId, shareId: share.remoteId, passCode: value, outputRoot: share.outputRoot });

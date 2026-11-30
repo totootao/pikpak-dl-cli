@@ -139,11 +139,22 @@ $('submitBtn').addEventListener('click', async () => {
   btn.disabled = true; btn.textContent = '提交中…';
   try {
     const data = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ text }) });
-    if (data.ok) { $('shareInput').value = ''; toast(`已添加 ${data.ids.length} 个任务`); loadJobs(); }
+    const issues = data.issues || [];
+    const issueHint = {
+      unsupported_link: '链接格式不支持，请使用 mypikpak.com/s/... 的分享链接',
+      ambiguous_code: '提取码有歧义，请只保留一个提取码',
+      input_too_large: '输入内容过长',
+    };
+    if (data.ok && data.ids.length) { $('shareInput').value = ''; toast(`已添加 ${data.ids.length} 个任务`); loadJobs(); }
+    else if (data.ok) {
+      // 解析失败时后端仍返回 ok:true 但 ids 为空，旧版只提示「已添加 0 个任务」，看不出原因。
+      const hint = issues.map(i => issueHint[i]).filter(Boolean).join('；') || '未识别到有效的分享链接，请检查链接与提取码';
+      toast('未添加任务：' + hint, 10000);
+    }
     else {
       const reasons = { login_required: '请先配置 PikPak 凭证', empty_input: '未识别到有效的分享链接' };
-      toast(reasons[data.reason] || ('提交失败：' + (data.reason || '未知错误')));
-      if (data.issues && data.issues.length) toast('分享文本解析有问题，请检查提取码');
+      toast(reasons[data.reason] || ('提交失败：' + (data.reason || '未知错误')), 10000);
+      if (issues.length) toast('分享文本解析有问题，请检查提取码', 10000);
     }
   } catch (e) { toast('提交失败：' + e.message); }
   finally { btn.disabled = false; btn.textContent = '开始下载'; loadStatus(); }
