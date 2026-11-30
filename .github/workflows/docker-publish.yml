@@ -47,6 +47,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          # 不生成任何含项目原名的标签/描述：关闭默认标签，只保留自定义项。
+          labels: |
+            org.opencontainers.image.title=Cloud Downloader
+            org.opencontainers.image.description=Web downloader for shared cloud drives
+            org.opencontainers.image.vendor=totootao
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,format=short

@@ -57,7 +57,7 @@ async function loadConfig(): Promise<Config> {
 
 const config = await loadConfig();
 const { server } = await createServer(config);
-console.log(`PikPak Web 已启动：http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${config.port}`);
+console.log(`Cloud Downloader 已启动：http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${config.port}`);
 console.log(`登录密码：${config.password}`);
 console.log(`下载目录：${config.outputRoot}`);
 console.log(`状态目录：${config.stateDir}`);

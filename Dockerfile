@@ -1,4 +1,4 @@
-# PikPak Web 下载器容器镜像
+# Cloud Downloader 容器镜像
 # 基于 Bun 官方镜像，直接以 TypeScript 运行（无需编译）。
 FROM oven/bun:1.4-slim
 
