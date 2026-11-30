@@ -101,6 +101,23 @@ docker rm -f cloud-downloader     # 删除容器
 
 镜像由 `.github/workflows/docker-publish.yml` 在 push 到 main（改动涉及 Dockerfile/web/src/workflow）或手动触发（workflow_dispatch）时自动构建推送。Docker Hub 用户名与 token 以加密 Secrets（`DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`）形式存于仓库 Settings → Secrets and variables → Actions。
 
+## 日志与排错
+
+配置凭证失败时，详细原因会同时输出到 **容器日志** 和 **Web 页面下方「运行日志」区**：
+
+```bash
+docker logs --tail 200 cloud-downloader     # 或 docker logs -f cloud-downloader 实时跟踪
+```
+
+- `invalid_grant` / `invalid refresh token`：refresh_token 已失效或已被轮换，只能重新登录取全新 token，或改用「账号登录」。
+- `quota: provider-error`：token **已通过验证**（refresh 与身份识别都成功），只是配额探测接口 `https://api-drive.mypikpak.com/drive/v1/about` 返回了错误。上层的 `requestJson` 为保护秘密会隐藏服务端描述，因此只显示笼统的 `provider-error`。新版已把该检查改为**非阻塞**（不阻止凭证保存），并把服务端原始响应（HTTP 状态 + 响应体）打印到日志，同时用 `okhttp` / 浏览器 UA / 带 `X-Device-ID` 三种请求头组合各探测一次。
+- 日志里常见：
+  - `error_code 16` / `unauthenticated`：access_token 未被 drive 域接受，多为 token 过期或签发域不匹配；
+  - `4126` / `AccessProhibited` / `PROHIBITED:CN:<IP>`：容器出口是机房 IP，被地区限制，需把 `HTTP_PROXY` / `HTTPS_PROXY` 指向住宅/家庭出口；
+  - 非 JSON 响应、`network-error`、连接超时：代理未生效或域名被拦截，检查代理软件的「允许局域网连接」与容器到 `192.168.3.254` 的可达性。
+
+排查时把日志里 `[quota] ...` 开头的行完整贴出即可进一步定位。
+
 ## 目录结构
 
 ```
