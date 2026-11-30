@@ -351,6 +351,14 @@ export class WebRuntime {
       console.log(msg);
       this.eventLog.push({ at: new Date().toISOString(), type: "info", text: msg });
     }
+    // 旧版本把 needs_reconciliation（机房 IP / NAS 身份抖动）误判为 needs_attention 永久终态，
+    // 这些文件会卡住、part 不改名、云盘副本不回收。更新后重启时把这类误判恢复为可调度状态。
+    const revived = this.store.reviveReconciliationAttention(account);
+    if (revived > 0) {
+      const msg = `[start] 已恢复 ${revived} 个被误判为需核对的文件，重新排队下载`;
+      console.log(msg);
+      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: msg });
+    }
     const root = this.getOutputRoot();
     await mkdir(root, { recursive: true });
     // 每个分享有自己的 output_root（改过目录或旧任务可能不同）。启动时不预建这些目录，

@@ -391,6 +391,20 @@ export class Store {
         next === "failed" ? null : BigInt(now + delay), reason, fileId);
     });
   }
+  // 省空间串行模式专用：needs_reconciliation 多为机房 IP 下元数据解析失败或 NAS 临时文件身份抖动，
+  // 属于可恢复错误。与 transientFailure 不同，它保留当前状态（publishing/reconciling 的核对路径不能丢），
+  // 只累加封顶重试次数与退避时间，让串行步骤原地断点续传，而不是打成 needs_attention 被永久跳过。
+  persistentRetry(accountId: string, fileId: string, reason: string, now = Date.now()): void {
+    if (!/^[a-z_]{1,64}$/.test(reason)) throw new AppError("invalid_input");
+    this.transaction(() => {
+      const file = this.file(accountId, fileId);
+      if (!["discovered", "ready", "saving", "awaiting_remote", "downloading", "verifying", "publishing", "reconciling", "retry_wait", "waiting_space"].includes(file.state)) throw new AppError("invalid_transition");
+      const retries = file.retries < 4n ? file.retries + 1n : 4n;
+      const exponent = Number(file.retries < 4n ? file.retries : 4n);
+      this.run("UPDATE files SET retries=?,retry_at=?,last_error=? WHERE id=?", retries,
+        BigInt(now + Math.min(1000 * 2 ** exponent, 30000)), reason, fileId);
+    });
+  }
   // 串行锚定用：读取文件当前的重试到期时间（毫秒时间戳），没有设置时为 0。
   retryAt(accountId: string, fileId: string): number {
     const row = this.get<{ retry_at: number | null }>("SELECT retry_at FROM files WHERE id=? AND account_id=?", fileId, accountId);
@@ -686,6 +700,23 @@ export class Store {
         this.share(accountId, id);
         this.run("UPDATE shares SET paused=0 WHERE id=?", id); this.run("UPDATE files SET paused=0 WHERE share_id=?", id);
       } else { this.file(accountId, id); this.run("UPDATE files SET paused=0 WHERE id=?", id); }
+    });
+  }
+  // 启动恢复：旧版本把 needs_reconciliation（机房 IP 元数据解析失败、NAS 临时文件身份抖动）
+  // 一律打成 needs_attention 永久终态，导致这些文件更新后仍永久卡住——part 不改名、云盘副本不回收。
+  // 只恢复确属此类误判、且没有未确认云盘操作的文件；已发布到一半的恢复为 reconciling 走核对路径，
+  // 其余回到 ready 重新下载。真正的 needs_attention（有未确认操作、其它原因）保持不动。
+  reviveReconciliationAttention(accountId: string): number {
+    return this.transaction(() => {
+      const rows = this.all<{ id: string; published: number }>(`SELECT f.id,
+        CASE WHEN d.sha256 IS NOT NULL AND d.completed_at IS NULL THEN 1 ELSE 0 END AS published
+        FROM files f LEFT JOIN deliveries d ON d.file_id=f.id
+        WHERE f.account_id=? AND f.state='needs_attention' AND f.last_error='needs_reconciliation' AND f.cancelled=0
+        AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.file_id=f.id AND o.status<>'confirmed')`, accountId);
+      for (const row of rows) {
+        this.run("UPDATE files SET state=?,retry_at=NULL,retries=0 WHERE id=?", row.published ? "reconciling" : "ready", row.id);
+      }
+      return rows.length;
     });
   }
   // 全部开始：清除全部单项暂停，不改变取消标记。

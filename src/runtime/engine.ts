@@ -439,7 +439,11 @@ export class Engine {
       : this.store.nextFile(account, Date.now(), [...this.pool.keys(), ...this.releasing]);
     if (!file) return false;
     // 退避期未到：原地等待到重试时刻，返回让会话再次调度；不把名额让给后面的文件。
-    if (serial && file.state === "retry_wait") {
+    // 按 retry_at 通用判断（而非只看状态）：retry_wait/waiting_space 之外，串行模式的 needs_reconciliation
+    // 也用 persistentRetry 设了 retry_at 并保留原状态，若这里不等待就会立刻重连、再次撞上机房 IP 形成忙循环。
+    // 正常在途文件的 retry_at 为 NULL（checkpoint 不写它），不会被误等待；waiting_space 的 60 秒退避
+    // 同样在这里被遵守，消除 saving→waiting_space 每 0.6 秒一次的刷屏。
+    if (serial) {
       const delay = this.store.retryAt(account, file.id) - Date.now();
       if (delay > 0) { await this.wait(Math.min(delay, 30000), signal); return !signal.aborted; }
     }
@@ -577,6 +581,11 @@ export class Engine {
     } else if (error instanceof ShareScanError) this.store.fileError(account, file.id, error.code);
     else if ((error instanceof DownloadError && error.code === "version_changed") || (error instanceof Error && error.message === "source-version-changed")) {
       this.store.fileError(account, file.id, "version_changed"); this.store.requestRescan(account, file.shareId);
+    } else if (this.options.serialSave === true && error instanceof AppError && error.code === "needs_reconciliation") {
+      // 省空间串行模式：needs_reconciliation 多为机房 IP 下元数据解析失败或 NAS 临时文件身份抖动，
+      // 打成 needs_attention 会让文件被永久跳过——part 不改名、副本不回收、调度切到下一个文件，
+      // 违背“一个文件真下载成功才下一个”。这里保留当前状态原地持久重试，直到真正成功。
+      this.store.persistentRetry(account, file.id, "needs_reconciliation", Date.now());
     } else if (current.state === "publishing" || error instanceof AppError || (error instanceof ProviderError && error.status === 404)) this.store.fileError(account, file.id, "needs_reconciliation", true);
     else if (error instanceof DownloadError || error instanceof ProviderError) {
       // 省空间串行模式：网络抖动等瞬时错误用持久重试，不因次数耗尽转 failed——

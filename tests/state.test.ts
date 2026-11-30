@@ -398,3 +398,19 @@ test("重启清理：clearAllPauses 清除所有类型暂停，clearRateLimit �
   expect(reopened.rateLimited("account-a")).toBe(false);
 });
 
+test("启动恢复：只恢复 needs_reconciliation 误判的 needs_attention，保留真正的待核对文件", () => {
+  const f = fixture();
+  const id = f.file.id;
+  // 误判场景：needs_reconciliation 打成 needs_attention，无未确认操作 → 恢复为 ready。
+  f.store.transition("account-a", id, "ready");
+  f.store.fileError("account-a", id, "needs_reconciliation", true);
+  expect(f.store.file("account-a", id).state).toBe("needs_attention");
+  expect(f.store.reviveReconciliationAttention("account-a")).toBe(1);
+  expect(f.store.file("account-a", id).state).toBe("ready");
+
+  // 真正的待核对：其它原因的 needs_attention 不被恢复（当前已是 ready，直接置终态）。
+  f.store.fileError("account-a", id, "copy_version_changed", true);
+  expect(f.store.reviveReconciliationAttention("account-a")).toBe(0);
+  expect(f.store.file("account-a", id).state).toBe("needs_attention");
+});
+

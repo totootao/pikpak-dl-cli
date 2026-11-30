@@ -454,3 +454,35 @@ test("普通模式网络失败仍耗尽转 failed，串行持久模式不耗尽"
     expect(f.store.nextSerialFile("account")?.id).not.toBe(head.id);
   } finally { await f.close(); }
 });
+
+test("needs_reconciliation 持久重试保留原状态与核对路径，不转 needs_attention", async () => {
+  const f = await fixture(3, [40, 40, 40], { serialSave: true });
+  try {
+    const signal = new AbortController().signal;
+    await f.engine.scan(signal);
+    const head = f.store.nextSerialFile("account")!;
+
+    // 下载阶段的可恢复错误：保留 downloading，原地退避，队首仍锁定该文件。
+    f.store.transition("account", head.id, "ready");
+    f.store.transition("account", head.id, "downloading");
+    f.store.persistentRetry("account", head.id, "needs_reconciliation", Date.now());
+    expect(f.store.file("account", head.id).state).toBe("downloading");
+    expect(f.store.file("account", head.id).lastError).toBe("needs_reconciliation");
+    expect(f.store.retryAt("account", head.id)).toBeGreaterThan(Date.now());
+    expect(f.store.nextSerialFile("account")?.id).toBe(head.id);
+
+    // 发布阶段的核对错误：保留 publishing（核对路径不能丢，改名完成后要能确认）。
+    const second = f.store.files("account").find(file => file.id !== head.id)!;
+    f.store.transition("account", second.id, "ready");
+    f.store.transition("account", second.id, "downloading");
+    f.store.transition("account", second.id, "verifying");
+    f.store.transition("account", second.id, "publishing");
+    f.store.persistentRetry("account", second.id, "needs_reconciliation", Date.now());
+    expect(f.store.file("account", second.id).state).toBe("publishing");
+
+    // 反复失败只累加到封顶，不转 needs_attention / failed。
+    for (let i = 0; i < 10; i++) f.store.persistentRetry("account", head.id, "needs_reconciliation", Date.now());
+    expect(f.store.file("account", head.id).state).toBe("downloading");
+    expect(f.store.file("account", head.id).retries).toBe(4n);
+  } finally { await f.close(); }
+});
