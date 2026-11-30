@@ -128,6 +128,21 @@ export async function createServer(options: ServerOptions) {
       }
     }
 
+    // 容器内用账号密码直接登录，自动获取 refresh_token 并托管续期。
+    // 密码只在本次请求内存中使用，不写入任何文件或日志。
+    if (path === "/api/credentials/login" && method === "POST") {
+      let body: any = {};
+      try { body = await request.json(); } catch {}
+      try {
+        const result = await runtime.configureWithPassword(String(body.username ?? ""), String(body.password ?? ""));
+        await runtime.start();
+        return json({ ok: true, accountId: result.accountId, profile: result.profile });
+      } catch (error) {
+        const reason = error instanceof AppError ? error.code : (error as any)?.message ?? "signin_failed";
+        return json({ ok: false, reason }, 400);
+      }
+    }
+
     if (path === "/api/credentials/clear" && method === "POST") {
       try { await runtime.clearCredentials(); return json({ ok: true }); }
       catch (error) { return json({ ok: false, reason: (error as any)?.message ?? "clear_failed" }, 400); }

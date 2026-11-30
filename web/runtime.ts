@@ -14,7 +14,7 @@ import { Engine, type RuntimeEvent } from "../src/runtime/engine";
 import { RuntimeSession } from "../src/runtime/session";
 import { IntakeReceiver } from "../src/intake/receiver";
 import { systemFiles } from "../src/platform/file-system";
-import { refresh, identity, quotaReadable, transport } from "../src/pikpak/protocol";
+import { refresh, identity, quotaReadable, transport, type Tokens } from "../src/pikpak/protocol";
 import type { Clipboard } from "../src/intake/clipboard";
 import type { ClipboardSnapshot } from "../src/platform/types";
 import { AppError } from "../src/errors";
@@ -39,6 +39,49 @@ const apiTransport: Transport = (input, init) => fetch(input, {
   ...init,
   headers: { "User-Agent": "okhttp/4.9.0", ...(init?.headers ?? {}) },
 });
+
+const AUTH_BASE = "https://user.mypikpak.com";
+
+// 直接用账号密码登录，让容器自己拿到 refresh_token。
+// 只在内存中使用密码，不落盘、不写日志；之后由 SessionManager 自动续期。
+async function signInWithPassword(username: string, password: string): Promise<Tokens> {
+  const headers = { "Content-Type": "application/json; charset=utf-8" };
+  const initRes = await apiTransport(`${AUTH_BASE}/v1/shield/captcha/init`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      client_id: WEB_CLIENT.clientId,
+      action: "POST:/v1/auth/signin",
+      device_id: randomUUID(),
+      captcha_token: "",
+      meta: { username, client_version: "2.0.0", package_name: "com.pikpak.android" },
+    }),
+  });
+  const initData: any = await initRes.json().catch(() => ({}));
+  const captchaToken = typeof initData.captcha_token === "string" ? initData.captcha_token : "";
+
+  const res = await apiTransport(`${AUTH_BASE}/v1/auth/signin`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      client_id: WEB_CLIENT.clientId,
+      client_secret: WEB_CLIENT.clientSecret,
+      username,
+      password,
+      captcha_token: captchaToken,
+    }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || typeof data.refresh_token !== "string" || !data.refresh_token) {
+    const desc = data.error_description || data.error || `http_${res.status}`;
+    throw new Error(`signin_failed: ${desc}`);
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expiresIn: typeof data.expires_in === "number" ? data.expires_in : 0,
+  };
+}
 
 export type JobView = {
   id: string;
@@ -92,7 +135,16 @@ export class WebRuntime {
     this.sessionManager = new SessionManager(this.secrets, apiTransport);
   }
 
-  // 用 refresh_token 建立会话（无需浏览器 OAuth）。
+  // 用账号密码在容器内直接登录（走容器自己的网络/代理），自动获取并托管 token。
+  async configureWithPassword(username: string, password: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
+    const user = username.trim();
+    if (!user || !password) throw new AppError("invalid_input");
+    await this.secrets.set("openid-client.v1", JSON.stringify(WEB_CLIENT));
+    const tokens = await signInWithPassword(user, password);
+    return this.activate(tokens, tokens.refreshToken);
+  }
+
+  // 用手工粘贴的 refresh_token 建立会话（备用方式）。
   async configureCredentials(refreshToken: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
     const token = refreshToken.trim();
     if (!token) throw new AppError("invalid_input");
@@ -101,11 +153,17 @@ export class WebRuntime {
     const client = await this.sessionManager.client();
     // 用 refresh_token 换取 access_token（非浏览器 UA，避免 permission_denied）。
     const tokens = await refresh(client, token, apiTransport);
+    return this.activate(tokens, token);
+  }
+
+  private async activate(tokens: Tokens, fallbackRefreshToken?: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
+    const client = await this.sessionManager.client();
     const id = await identity(tokens.accessToken, apiTransport);
     await quotaReadable(tokens.accessToken, apiTransport);
     // 清掉旧会话后写入新会话。
     await this.sessionManager.logout().catch(() => {});
-    const accountId = await this.sessionManager.accept({ ...tokens, refreshToken: tokens.refreshToken ?? token }, client);
+    const accountId = await this.sessionManager.accept(
+      { ...tokens, refreshToken: tokens.refreshToken ?? fallbackRefreshToken }, client);
     this.store.ensureAccount(accountId);
     this.store.setConfig("active_account", accountId);
     this.store.clearAuthenticationPause(accountId);

@@ -61,9 +61,22 @@
     <div class="modal-head"><h2>设置</h2><button id="closeSettings" class="btn-ghost">✕</button></div>
 
     <div class="field">
-      <label>PikPak 凭证（refresh_token）</label>
-      <p class="muted small">在浏览器无痕窗口登录 <a href="https://mypikpak.com/drive" target="_blank">mypikpak.com/drive</a>，F12 控制台执行：<code>JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token</code>，复制输出的字符串填入下方。<b>不要点退出登录</b>（会吊销 token），填完直接关闭无痕窗口。</p>
-      <textarea id="tokenInput" rows="3" placeholder="粘贴 refresh_token"></textarea>
+      <label>账号登录（推荐）</label>
+      <p class="muted small">由容器直接登录并自动获取、续期 token，<b>不用手工复制</b>。密码只在本次请求中使用，不会保存。需要容器能访问 PikPak（Docker 命令里的代理环境变量）。</p>
+      <input id="loginUser" type="text" placeholder="邮箱 / 用户名" autocomplete="username">
+      <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password">
+      <div class="row">
+        <span class="hint-inline"></span>
+        <button id="loginBtn" class="btn-primary">登录并自动配置</button>
+      </div>
+    </div>
+
+    <hr>
+
+    <div class="field">
+      <label>手动填写 refresh_token（备用）</label>
+      <p class="muted small">token <b>是一次性的</b>：用过、被网页轮换、或别的端登录都会让它作废，不要复用旧串。① 关掉其它已登录 PikPak 的窗口/App；② 新开无痕窗口打开 <a href="https://mypikpak.com/drive" target="_blank">mypikpak.com/drive</a>，<b>先退出登录再重新登录</b>（只刷新页面拿到的还是旧值）；③ 登录后立刻在 F12 控制台执行 <code>copy(JSON.parse(localStorage.getItem("credentials_YUMx5nI8ZU8Ap8pm")).refresh_token)</code>，一键复制整串（别手动选中，容易漏字符）；④ 立刻粘贴保存，成功后直接关闭无痕窗口，不要再点退出登录或打开该账号网页。</p>
+      <textarea id="tokenInput" rows="3" placeholder="粘贴 refresh_token，或整段 credentials JSON"></textarea>
       <div class="row">
         <span id="credStatus" class="hint-inline"></span>
         <button id="saveToken" class="btn-primary">保存凭证</button>

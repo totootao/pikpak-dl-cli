@@ -2,12 +2,43 @@ const $ = id => document.getElementById(id);
 let eventCursor = 0;
 let pollTimer = null;
 
-function toast(msg) {
+function toast(msg, ms = 3000) {
   const el = $('toast');
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 3000);
+  toast._t = setTimeout(() => el.classList.add('hidden'), ms);
+}
+
+// 允许直接粘贴整段 credentials JSON，避免手工截取长串时漏字符。
+function extractToken(raw) {
+  const s = raw.trim();
+  if (!s) return '';
+  if (s.startsWith('{')) {
+    try {
+      const o = JSON.parse(s);
+      const t = o.refresh_token || o.refreshToken || (o.credentials && o.credentials.refresh_token);
+      if (t) return String(t).trim();
+    } catch (e) { /* 继续用正则兜底 */ }
+    const m = s.match(/"refresh_token"\s*:\s*"([^"]+)"/);
+    if (m) return m[1];
+  }
+  return s;
+}
+
+function credentialError(reason) {
+  const r = String(reason || '');
+  if (/invalid_grant|invalid refresh token|4126/i.test(r))
+    return '保存失败：这个 refresh_token 已被 PikPak 判定为失效（invalid_grant）。它是一次性的，被用过/轮换过/被别的端登录挤掉都会作废。请退出登录后重新登录，用 copy(...) 取全新 token 立刻粘贴，或改用上方「账号登录」。';
+  if (/AccessProhibited|not available in your region/i.test(r))
+    return '登录失败：容器出口 IP 被 PikPak 地区限制（当前是机房 IP）。请确认 Docker 的 HTTP_PROXY / HTTPS_PROXY 指向你的代理后重试。';
+  if (/captcha/i.test(r))
+    return '登录失败：PikPak 要求人机验证，自动登录未通过。请改用下方手动填写 refresh_token。';
+  if (/key does not match|permission_denied/i.test(r))
+    return '保存失败：client 不匹配。请拉取最新镜像 totootao/cloud-downloader:latest 后重试。';
+  if (/fetch failed|ENOTFOUND|ETIMEDOUT|network|ECONN/i.test(r))
+    return '保存失败：容器连不上 PikPak，检查 Docker 的代理环境变量与网络。';
+  return '保存失败：' + (r || '凭证无效或网络不通');
 }
 
 async function api(path, options = {}) {
@@ -128,15 +159,32 @@ $('closeSettings').addEventListener('click', () => $('settingsModal').classList.
 $('settingsModal').addEventListener('click', e => { if (e.target === $('settingsModal')) $('settingsModal').classList.add('hidden'); });
 
 $('saveToken').addEventListener('click', async () => {
-  const token = $('tokenInput').value.trim();
+  const token = extractToken($('tokenInput').value);
   if (!token) { toast('请输入 refresh_token'); return; }
   const btn = $('saveToken'); btn.disabled = true; btn.textContent = '验证中…';
   try {
     const data = await api('/api/credentials', { method: 'POST', body: JSON.stringify({ refreshToken: token }) });
     if (data.ok) { toast('凭证保存成功'); $('tokenInput').value = ''; $('credStatus').textContent = '✓ 已配置 PikPak 凭证'; loadStatus(); }
-    else toast('保存失败：' + (data.reason || '凭证无效或网络不通'));
-  } catch (e) { toast('保存失败：' + e.message); }
+    else toast(credentialError(data.reason), 12000);
+  } catch (e) { toast(credentialError(e.message), 12000); }
   finally { btn.disabled = false; btn.textContent = '保存凭证'; }
+});
+
+$('loginBtn').addEventListener('click', async () => {
+  const username = $('loginUser').value.trim();
+  const password = $('loginPass').value;
+  if (!username || !password) { toast('请输入账号和密码'); return; }
+  const btn = $('loginBtn'); btn.disabled = true; btn.textContent = '登录中…';
+  try {
+    const data = await api('/api/credentials/login', { method: 'POST', body: JSON.stringify({ username, password }) });
+    if (data.ok) {
+      toast('登录成功，token 已自动配置并会持续续期');
+      $('loginPass').value = '';
+      $('credStatus').textContent = '✓ 已配置 PikPak 凭证';
+      loadStatus();
+    } else toast(credentialError(data.reason), 12000);
+  } catch (e) { toast(credentialError(e.message), 12000); }
+  finally { btn.disabled = false; btn.textContent = '登录并自动配置'; }
 });
 
 $('saveOutput').addEventListener('click', async () => {
