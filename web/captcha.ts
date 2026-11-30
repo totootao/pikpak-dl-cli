@@ -12,14 +12,23 @@ const REDIRECT_URI = "xlaccsdk01://xbase.cloud/callback?state=harbor";
 const WEB_ALGORITHMS = [
   "C9qPpZLN8ucRTaTiUMWYS9cQvWOE", "+r6CQVxjzJV6LCV", "F", "pFJRC",
   "9WXYIDGrwTCz2OiVlgZa90qpECPD6olt", "/750aCr4lm/Sly/c", "RB+DT/gZCrbV", "",
-  "CyLsf7hdkIRxRm215hl", "7XvLi2tOYP0Y92b", "ZGTXXxu8E/MIWaEDB+Sm/", "1UI3",
+  "CyLsf7hdkIRxRm215hl", "7xHvLi2tOYP0Y92b", "ZGTXXxu8E/MIWaEDB+Sm/", "1UI3",
   "E7fP5Pfijd+7K+t6Tg/NhuLq0eEUVChpJSkrKxpO", "ihtqpG6FMt65+Xk+tWUH2", "NhXXU9rg4XXdzo7u5o",
 ];
 const md5 = (value: string) => createHash("md5").update(value).digest("hex");
 
+// PikPak 服务端校验签名时要求 device_id 为 32 位小写十六进制。
+// 浏览器端取 localStorage.deviceid 的最后一段前 32 字符；带横杠的 UUID 会签名失败。
+function normalizeDeviceId(input: string): string {
+  const raw = (input ?? "").trim().replace(/-/g, "");
+  const last = raw.split(".").pop() ?? "";
+  const id = last.slice(0, 32).toLowerCase();
+  return /^[0-9a-f]{32}$/.test(id) ? id : "";
+}
+
 // 设备 ID：持久化在 state 目录，重启后保持不变（AList 用 md5(用户名+密码)，这里用随机 UUID 稳定保存）。
-function captchaSign(deviceId: string): { timestamp: string; captcha_sign: string } {
-  const timestamp = String(Date.now());
+// timestamp 可注入，便于测试用固定值确定性验证算法（生产调用用当前毫秒时间）。
+export function captchaSign(deviceId: string, timestamp = String(Date.now())): { timestamp: string; captcha_sign: string } {
   let value = `${CLIENT_ID}${CLIENT_VERSION}${PACKAGE_NAME}${deviceId}${timestamp}`;
   for (const algorithm of WEB_ALGORITHMS) value = md5(value + algorithm);
   return { timestamp, captcha_sign: `1.${value}` };
@@ -34,7 +43,7 @@ export class CaptchaManager {
   private readonly action: string;
 
   constructor(private readonly http: Transport, deviceId: string, action = "GET:/drive/v1/files") {
-    this.deviceId = deviceId || randomUUID();
+    this.deviceId = normalizeDeviceId(deviceId) || normalizeDeviceId(randomUUID())!;
     this.action = action;
   }
 

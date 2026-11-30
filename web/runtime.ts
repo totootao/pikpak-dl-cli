@@ -37,7 +37,9 @@ const WEB_CLIENT = {
 // PikPak 会对「浏览器 UA + client_secret」返回 permission_denied，
 // 因此认证相关请求统一使用非浏览器 UA（与 AList 的 okhttp 行为一致）。
 // 固定的设备 ID：PikPak drive API 要求 X-Device-ID，且重启后保持不变，避免 token 被判为换设备。
-const DEVICE_ID = "57bef3c6-f361-4bc4-87cc-39c458ee7f5c";
+// PikPak 要求 device_id 为 32 位小写十六进制（网页取 localStorage.deviceid 末段前 32 字符）。
+// 带横杠的 UUID 会导致签名验证失败（invalid captcha_sign），务必保持 32 hex 格式。
+const DEVICE_ID = "57bef3c6f3614bc487cc39c458ee7f5c";
 // captcha token 由 activate() 建立并预热；drive 请求自动带上当前 token。
 let captcha: CaptchaManager | null = null;
 const apiTransport: Transport = async (input, init) => {
