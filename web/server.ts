@@ -121,8 +121,10 @@ export async function createServer(options: ServerOptions) {
       try {
         const result = await runtime.configureCredentials(String(body.refreshToken ?? ""));
         await runtime.start();
+        console.log("[credentials] configured via refresh_token:", result.accountId);
         return json({ ok: true, accountId: result.accountId, profile: result.profile });
       } catch (error) {
+        console.error("[credentials] refresh_token failed:", error);
         const reason = error instanceof AppError ? error.code : (error as any)?.message ?? "configure_failed";
         return json({ ok: false, reason }, 400);
       }
@@ -136,8 +138,10 @@ export async function createServer(options: ServerOptions) {
       try {
         const result = await runtime.configureWithPassword(String(body.username ?? ""), String(body.password ?? ""));
         await runtime.start();
+        console.log("[credentials] configured via password:", result.accountId);
         return json({ ok: true, accountId: result.accountId, profile: result.profile });
       } catch (error) {
+        console.error("[credentials] password signin failed:", error);
         const reason = error instanceof AppError ? error.code : (error as any)?.message ?? "signin_failed";
         return json({ ok: false, reason }, 400);
       }

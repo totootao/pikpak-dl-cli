@@ -34,6 +34,8 @@ function credentialError(reason) {
     return '登录失败：容器出口 IP 被 PikPak 地区限制（当前是机房 IP）。请确认 Docker 的 HTTP_PROXY / HTTPS_PROXY 指向你的代理后重试。';
   if (/captcha/i.test(r))
     return '登录失败：PikPak 要求人机验证，自动登录未通过。请改用下方手动填写 refresh_token。';
+  if (/quota:/i.test(r))
+    return '配置阶段配额检查异常。新版已改为不阻断登录，并在运行日志里打印服务端原始响应；请拉取最新镜像后重试，再看下方运行日志。';
   if (/key does not match|permission_denied/i.test(r))
     return '保存失败：client 不匹配。请拉取最新镜像 totootao/cloud-downloader:latest 后重试。';
   if (/fetch failed|ENOTFOUND|ETIMEDOUT|network|ECONN/i.test(r))

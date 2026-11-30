@@ -14,7 +14,7 @@ import { Engine, type RuntimeEvent } from "../src/runtime/engine";
 import { RuntimeSession } from "../src/runtime/session";
 import { IntakeReceiver } from "../src/intake/receiver";
 import { systemFiles } from "../src/platform/file-system";
-import { refresh, identity, quotaReadable, transport, type Tokens } from "../src/pikpak/protocol";
+import { refresh, identity, type Tokens } from "../src/pikpak/protocol";
 import type { Clipboard } from "../src/intake/clipboard";
 import type { ClipboardSnapshot } from "../src/platform/types";
 import { AppError } from "../src/errors";
@@ -156,10 +156,43 @@ export class WebRuntime {
     return this.activate(tokens, token);
   }
 
+  // 配额接口只作可读性探测：失败不阻断凭证配置。
+  // 把服务端原始响应同时写入容器 stdout 与 Web 运行日志，方便定位代理/地区限制。
+  private async probeQuota(accessToken: string): Promise<void> {
+    const url = "https://api-drive.mypikpak.com/drive/v1/about";
+    const browserUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    const auth = `Bearer ${accessToken}`;
+    const variants = [
+      { label: "okhttp", headers: { "User-Agent": "okhttp/4.9.0", Authorization: auth } },
+      { label: "browser", headers: { "User-Agent": browserUa, Authorization: auth } },
+      // 开源实现（AList）会额外带 X-Device-ID，一并探测，便于判断是否为请求头差异。
+      { label: "browser+device", headers: { "User-Agent": browserUa, "X-Device-ID": randomUUID(), Authorization: auth } },
+    ];
+    const record = (text: string) => {
+      console.log("[quota] " + text);
+      this.eventLog.push({ at: new Date().toISOString(), type: "warning", text: "[quota] " + text });
+      if (this.eventLog.length > 300) this.eventLog.shift();
+    };
+    for (const v of variants) {
+      try {
+        const res = await fetch(url, {
+          headers: v.headers,
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = (await res.text()).slice(0, 600);
+        record(`${v.label}: http=${res.status} body=${body}`);
+        if (res.ok && !/"error"\s*:/i.test(body)) return;
+      } catch (err) {
+        record(`${v.label}: request failed: ${(err as Error)?.message ?? String(err)}`);
+      }
+    }
+    record("配额接口不可用（不阻断登录）；若后续下载报同样错误，多半是容器代理出口被 PikPak 判定为机房 IP");
+  }
+
   private async activate(tokens: Tokens, fallbackRefreshToken?: string): Promise<{ accountId: string; profile: { id: string; name: string | null; email: string | null } }> {
     const client = await this.sessionManager.client();
     const id = await identity(tokens.accessToken, apiTransport);
-    await quotaReadable(tokens.accessToken, apiTransport);
+    await this.probeQuota(tokens.accessToken);
     // 清掉旧会话后写入新会话。
     await this.sessionManager.logout().catch(() => {});
     const accountId = await this.sessionManager.accept(

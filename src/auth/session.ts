@@ -93,7 +93,12 @@ export class SessionManager {
   }
   async accept(tokens: Tokens, client: Client): Promise<string> {
     const accountId = await identity(tokens.accessToken, this.http);
-    await quotaReadable(tokens.accessToken, this.http);
+    // 配额接口只是前置探测：部分网络/客户端环境（代理、地区限制、请求头差异）会拒绝它，
+    // 但不应因此阻止会话建立。失败只记警告，运行时仍可正常重试。
+    try { await quotaReadable(tokens.accessToken, this.http); }
+    catch (error) {
+      console.warn("[session] quota probe failed (ignored):", error instanceof Error ? error.message : error);
+    }
     try { await this.save(tokens, accountId, client); }
     catch (error) { this.blocked = true; this.onFailure(accountId); throw error; }
     this.blocked = false;
