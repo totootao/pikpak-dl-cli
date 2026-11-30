@@ -1,6 +1,6 @@
 # 构建并推送 Docker 镜像到 Docker Hub。
 # 触发：push 到 main（涉及 Dockerfile / web / src / 本工作流）或手动触发。
-# 镜像名不含项目原名，仅显示 cloud-downloader。
+# 镜像名与元数据均为中性名称，不含项目原名。
 name: Publish Docker Image
 
 on:
@@ -42,20 +42,11 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          # 不生成任何含项目原名的标签/描述：关闭默认标签，只保留自定义项。
-          labels: |
-            org.opencontainers.image.title=Cloud Downloader
-            org.opencontainers.image.description=Web downloader for shared cloud drives
-            org.opencontainers.image.vendor=totootao
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-            type=raw,value={{date 'YYYYMMDD-HHmmss'}}
+      - name: Prepare tags
+        id: prep
+        run: |
+          echo "date=$(date -u +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(echo "${GITHUB_SHA}" | cut -c1-7)" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -63,15 +54,29 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:sha-${{ steps.prep.outputs.sha }}
+            ${{ env.IMAGE }}:${{ steps.prep.outputs.date }}
+          labels: |
+            org.opencontainers.image.title=Cloud Downloader
+            org.opencontainers.image.description=Web downloader for shared cloud drives
+            org.opencontainers.image.vendor=totootao
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Summary
+        env:
+          IMAGE: ${{ env.IMAGE }}
+          SHA: ${{ steps.prep.outputs.sha }}
+          DATE: ${{ steps.prep.outputs.date }}
         run: |
-          echo "### 镜像已推送 ✅" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 镜像已推送 ✅"
+            echo ""
+            echo '```'
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}:sha-${SHA}"
+            echo "${IMAGE}:${DATE}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
