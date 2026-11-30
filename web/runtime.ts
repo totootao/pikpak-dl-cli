@@ -19,6 +19,7 @@ import type { Clipboard } from "../src/intake/clipboard";
 import type { ClipboardSnapshot } from "../src/platform/types";
 import { AppError } from "../src/errors";
 import { FileSecrets } from "./secrets";
+import { CaptchaManager } from "./captcha";
 import { saveActiveFiles } from "../src/runtime/active-files";
 import { saveConnections } from "../src/download/connections";
 import type { Transport } from "../src/pikpak/protocol";
@@ -37,10 +38,30 @@ const WEB_CLIENT = {
 // 因此认证相关请求统一使用非浏览器 UA（与 AList 的 okhttp 行为一致）。
 // 固定的设备 ID：PikPak drive API 要求 X-Device-ID，且重启后保持不变，避免 token 被判为换设备。
 const DEVICE_ID = "57bef3c6-f361-4bc4-87cc-39c458ee7f5c";
-const apiTransport: Transport = (input, init) => fetch(input, {
-  ...init,
-  headers: { "User-Agent": "okhttp/4.9.0", "X-Device-ID": DEVICE_ID, ...(init?.headers ?? {}) },
-});
+// captcha token 由 activate() 建立并预热；drive 请求自动带上当前 token。
+let captcha: CaptchaManager | null = null;
+const apiTransport: Transport = async (input, init) => {
+  const send = () => {
+    const headers = new Headers(init?.headers ?? {});
+    if (!headers.has("User-Agent")) headers.set("User-Agent", "okhttp/4.9.0");
+    headers.set("X-Device-ID", DEVICE_ID);
+    // drive API 必须带 X-Captcha-Token（error_code 9 = captcha_invalid）。
+    // 调用方若已显式提供则尊重它（刷新请求会带旧 token）；否则注入缓存的当前值。
+    if (!headers.has("X-Captcha-Token") && captcha?.current()) headers.set("X-Captcha-Token", captcha.current());
+    return fetch(input, { ...init, headers });
+  };
+  const isDrive = String(input).includes("api-drive.mypikpak.com");
+  const first = await send();
+  if (!isDrive || !captcha || first.status !== 400) return first;
+  // 检测 captcha_invalid（error_code 9）：刷新 token 后用新 token 重放一次。
+  let body: Record<string, unknown> = {};
+  try { body = (await first.clone().json()) as Record<string, unknown>; } catch { return first; }
+  const code = body.error_code;
+  if (code !== 9 && body.error !== "captcha_invalid") return first;
+  console.log("[captcha] code=9 令牌失效，刷新后重试");
+  await captcha.refresh(true);
+  return send();
+};
 
 const AUTH_BASE = "https://user.mypikpak.com";
 
@@ -206,8 +227,28 @@ export class WebRuntime {
     saveActiveFiles(this.store, 1);
     saveConnections(this.store, 8);
     this.accountId = accountId;
+    // 预热 captcha token：drive API（扫描/列目录）必须带有效的 X-Captcha-Token。
+    await this.ensureCaptcha(accountId);
     const profile = await this.sessionManager.profile(accountId);
     return { accountId, profile };
+  }
+
+  // 确保 captcha 管理器存在且已预热。容器重启后需按持久化的 accountId 重建。
+  private async ensureCaptcha(accountId: string): Promise<void> {
+    const userId = accountId || this.store.config("active_account") || "";
+    if (!captcha) {
+      captcha = new CaptchaManager(apiTransport, DEVICE_ID);
+    }
+    captcha.setUserId(userId);
+    if (captcha.current()) return;
+    try {
+      await captcha.refresh();
+      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: "验证码令牌已就绪" });
+    } catch (err) {
+      const msg = (err as Error)?.message ?? String(err);
+      console.log("[captcha] 预热失败：" + msg);
+      this.eventLog.push({ at: new Date().toISOString(), type: "warning", text: "验证码令牌预热失败：" + msg });
+    }
   }
 
   hasCredentials(): boolean { return this.secrets.hasCredentials(); }
@@ -270,6 +311,8 @@ export class WebRuntime {
     if (!this.credentialsReady()) throw new AppError("login_required");
     const account = this.store.config("active_account")!;
     this.accountId = account;
+    // 容器重启后 captcha 缓存丢失，按持久化的账号 ID 重新预热。
+    await this.ensureCaptcha(account);
     const root = this.getOutputRoot();
     await mkdir(root, { recursive: true });
     const filesystem = systemFiles();
