@@ -233,9 +233,10 @@ export class WebRuntime {
     this.store.ensureAccount(accountId);
     this.store.setConfig("active_account", accountId);
     this.store.clearAuthenticationPause(accountId);
-    // 单任务串行：同时只下载 1 个文件；连接数适中。
+    // 单任务串行：同时只下载 1 个文件，且单连接顺序下载。
+    // NAS/网络挂载上分段并发乱序写会让读回校验误判、进度反复回退，故连接数固定为 1。
     saveActiveFiles(this.store, 1);
-    saveConnections(this.store, 8);
+    saveConnections(this.store, 1);
     this.accountId = accountId;
     // 预热 captcha token：drive API（扫描/列目录）必须带有效的 X-Captcha-Token。
     await this.ensureCaptcha(accountId);

@@ -11,7 +11,7 @@ import { FileWorkspace } from "../download/workspace";
 import { download, DownloadError, remainingBytes, type DownloadTransport } from "../download/transfer";
 import { publishVerified, reconcilePublication } from "../download/publish";
 import { originalLink, secureDownloadUrl } from "../download/original-link";
-import { configuredConnections } from "../download/connections";
+import { effectiveConnections } from "../download/connections";
 import { configuredActiveFiles } from "./active-files";
 import { collectShareAccess } from "../auth/share-access";
 import type { AccountTier } from "../pikpak/tier";
@@ -523,7 +523,8 @@ export class Engine {
           await download(this.store, account, target, remote, local, () => this.drive.file(remote.remoteId, taskSignal), taskSignal, bytes => {
             const now = Date.now();
             if (now - (this.progressAt.get(target.id) ?? 0) >= 250) { this.progressAt.set(target.id, now); this.event({ type: "progress", id: target.id, bytes, size: target.size }); }
-          }, this.http, { connections: configuredConnections(this.store), ...(remembered === undefined ? {} : { startConnections: remembered }),
+          }, this.http, { connections: effectiveConnections(this.store, Boolean(this.options.serialSave)),
+            ...(remembered === undefined ? {} : { startConnections: remembered }),
             onConcurrency: current => { this.concurrency.set(account, current); } });
           this.progressAt.delete(target.id);
           this.event({ type: "completed", id: target.id });
