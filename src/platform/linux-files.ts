@@ -11,6 +11,7 @@ const symbols = {
   fsync: { args: [FFIType.i32], returns: FFIType.i32 },
   statx: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
   renameat2: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+  linkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   unlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   fstatfs: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   __errno_location: { args: [], returns: FFIType.ptr },
@@ -24,7 +25,7 @@ const AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
 const O_CLOEXEC = 0o2000000;
 const STATX_BASIC_STATS = 0x7ff, STATX_BTIME = 0x800, RENAME_NOREPLACE = 1;
 const S_IFMT = 0o170000, S_IFREG = 0o100000;
-const errno = { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ENAMETOOLONG: 36, ENOTEMPTY: 39, ELOOP: 40 };
+const errno = { EPERM: 1, ENOENT: 2, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ENAMETOOLONG: 36, ENOTEMPTY: 39, ELOOP: 40, ENOSYS: 38, ENOTSUP: 95 };
 
 function fail(code: string): never { throw Object.assign(Error(code), { code }); }
 // 失败调用后立即读取 errno，中间不执行其他 JS。
@@ -82,6 +83,26 @@ function position(value: bigint): number {
 }
 // 未显式关闭的目录句柄在回收时关闭，与 macOS 原生句柄的析构一致。
 const leaked = new FinalizationRegistry<number>(fd => { c().close(fd); });
+
+// 发布改名决策（与 FFI 解耦，便于注入测试）：返回 true=已发布，false=目标已存在（调用方换新名字）。
+// 语义要求"绝不覆盖目标"：EEXIST/EISDIR/ENOTEMPTY 一律返回 false；其他真实错误抛出。
+export type RenameOps = { rename: () => number; link: () => number; removeSource: () => number; errno: () => number };
+export function publishRename(ops: RenameOps): boolean {
+  if (ops.rename() >= 0) return true;
+  const reason = ops.errno();
+  if (reason === errno.EEXIST || reason === errno.EISDIR || reason === errno.ENOTEMPTY) return false;
+  // NAS/fuse 网络挂载常不支持 RENAME_NOREPLACE 标志（EINVAL），甚至整个 renameat2 系统调用（ENOSYS/ENOTSUP）。
+  // 降级为 linkat + unlinkat：linkat 在目标已存在时同样失败（EEXIST），保持"绝不覆盖"语义；
+  // 两个名字指向同一 inode，身份不变，满足发布后以记录身份核对的 reconcilePublication。
+  // 这样下载校验已通过的文件能真正改名为成品，不再永远停留在 .pikpak-part。
+  if (reason === errno.EINVAL || reason === errno.ENOSYS || reason === errno.ENOTSUP) {
+    if (ops.link() >= 0) { check(ops.removeSource()); return true; }
+    const linkReason = ops.errno();
+    if (linkReason === errno.EEXIST || linkReason === errno.EISDIR || linkReason === errno.ENOTEMPTY) return false;
+    fileError(linkReason);
+  }
+  fileError(reason);
+}
 
 class LinuxFile implements LocalFile {
   private closed = false;
@@ -146,13 +167,13 @@ class LinuxDirectory implements LocalDirectory {
     if (this.device !== target.device) fail("unexpected-filesystem");
     const info = status(this.fd, from, 0);
     if ((info.mode & S_IFMT) !== S_IFREG || info.links !== 1) fail("unsafe-file");
-    if (c().renameat2(this.fd, from, target.fd, to, RENAME_NOREPLACE) < 0) {
-      const reason = lastError();
-      if (reason === errno.EEXIST || reason === errno.EISDIR || reason === errno.ENOTEMPTY) return false;
-      // 文件系统不支持不覆盖改名时直接报错，不以可能覆盖目标的方式代替。
-      if (reason === errno.EINVAL) fail("exclusive-rename-unsupported");
-      fileError(reason);
-    }
+    const published = publishRename({
+      rename: () => c().renameat2(this.fd, from, target.fd, to, RENAME_NOREPLACE),
+      link: () => c().linkat(this.fd, from, target.fd, to, 0),
+      removeSource: () => c().unlinkat(this.fd, from, 0),
+      errno: lastError,
+    });
+    if (!published) return false;
     check(c().fsync(target.fd)); check(c().fsync(this.fd));
     return true;
   }
