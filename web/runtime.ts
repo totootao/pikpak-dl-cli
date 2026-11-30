@@ -366,7 +366,10 @@ export class WebRuntime {
     const client = new PikpakClient(this.sessionManager, this.store, apiTransport);
     const drive = new Drive(client, account);
     const tier = new AccountTier(client, account, this.store);
-    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined, { tier, incrementalScan: true });
+    // 省空间串行模式：Web 面向小云盘用户，关闭预转存、单文件串行、下载完成后立即回收副本，
+    // 保证同一时刻云盘里最多只有正在处理的那一份副本，避免转存远快于下载导致空间被占满。
+    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined,
+      { tier, incrementalScan: true, serialSave: true });
     const receiver = new IntakeReceiver(this.store, secrets, account, root);
     const session = new RuntimeSession(this.store, account, engine, receiver, dummyClipboard);
     // 关闭剪贴板监听：Web 只走手动提交。

@@ -19,7 +19,9 @@ import { scanBlockingPauses } from "../state/model";
 
 export type RuntimeEvent = { type: string; id?: string; reason?: string; count?: number; bytes?: bigint; size?: bigint };
 export type ActiveTarget = { fileId: string; shareId: string };
-export type EngineOptions = { tier?: Pick<AccountTier, "refresh" | "cap">; incrementalScan?: boolean };
+// serialSave：省空间串行模式（小云盘用）——关闭预转存，转存完全由串行下载步骤驱动，
+// 且每个文件交付完成后立即回收其云盘副本，保证同一时刻云盘里最多只有正在处理的那一份副本。
+export type EngineOptions = { tier?: Pick<AccountTier, "refresh" | "cap">; incrementalScan?: boolean; serialSave?: boolean };
 // 手动释放的预览：可释放的副本数、合计大小、其中未完成文件的副本数，以及释放后会删除的记录数（已完成或已取消的文件，没有文件的已取消分享各算一条）；
 // 不能释放时给出原因。
 export type ReleasePreview = { ok: true; copies: number; bytes: bigint; unfinished: number; removed: number } | { ok: false; reason: string };
@@ -111,7 +113,7 @@ export class Engine {
     if (this.presaveTarget?.fileId !== except) this.presaveHalt?.abort();
   }
   // 实际生效的同时下载数：配置值与账号等级上限中的较小值；未提供等级时按未知处理（1）。
-  capacity(): number { return Math.min(configuredActiveFiles(this.store), this.options.tier?.cap ?? 1); }
+  capacity(): number { return this.options.serialSave ? 1 : Math.min(configuredActiveFiles(this.store), this.options.tier?.cap ?? 1); }
   activeFiles(): ActiveTarget[] { return [...this.pool.values()].map(({ fileId, shareId }) => ({ fileId, shareId })); }
   isPooled(fileId: string): boolean { return this.pool.has(fileId); }
   // 中断匹配的在途文件与预先转存，等它们在安全点返回（检查点已保存）。
@@ -365,6 +367,9 @@ export class Engine {
   // 按队列顺序把尚无副本的文件转存到云盘，空间不足时先按现有规则回收已交付的副本；仍放不下时停在这个文件、
   // 记为等待云端空间，等有文件交付或副本释放后再试，最长 60 秒。用户暂停队列与任何系统暂停、限流期间不进行。
   async presave(signal: AbortSignal): Promise<boolean> {
+    // 省空间串行模式：不做预转存，转存完全交给 stepOnce 在下载该文件前进行，
+    // 避免并发预转存把有限云盘塞满（saving → waiting_space 反复）。
+    if (this.options.serialSave) return false;
     const halt = new AbortController(); this.presaveHalt = halt;
     const done = this.presaveOnce(AbortSignal.any([signal, halt.signal])); this.presaveDone = done;
     try { return await done; } finally { this.presaveTarget = null; this.presaveHalt = null; this.presaveDone = null; }
@@ -444,6 +449,7 @@ export class Engine {
             await publishVerified(this.store, account, target, local, { gcid: target.gcid, sha256: saved.sha256! }, taskSignal);
           }
           this.event({ type: "completed", id: target.id });
+          if (this.options.serialSave) await this.reclaimCopy(target.id, taskSignal);
         };
       } else {
         let copy = this.store.copyForFile(account, file.id);
@@ -499,6 +505,7 @@ export class Engine {
             onConcurrency: current => { this.concurrency.set(account, current); } });
           this.progressAt.delete(target.id);
           this.event({ type: "completed", id: target.id });
+          if (this.options.serialSave) await this.reclaimCopy(target.id, taskSignal);
         };
       }
     } catch (error) { return this.failed(error, file, accessReference, signal); }
@@ -514,6 +521,19 @@ export class Engine {
     try { workspace = await this.local(file); await delivery(workspace, signal); return true; }
     catch (error) { return this.failed(error, file, accessReference, signal); }
     finally { await workspace?.close(); }
+  }
+  // 省空间串行模式：文件交付完成后立即回收它的云盘副本，腾出空间给下一个文件转存。
+  // 只删云端副本、不删任务记录（与手动 release 不同）；回收失败不影响已完成文件，下次 space.ensure 仍会按需回收。
+  private async reclaimCopy(fileId: string, signal: AbortSignal): Promise<void> {
+    const account = this.drive.accountId;
+    try {
+      const copy = this.store.copyForFile(account, fileId);
+      if (!copy || !this.store.canReclaim(account, copy.id)) return;
+      const outcome = await this.exclusive(() => this.space.release(copy.id, fileId, signal));
+      if (outcome.outcome === "released" || outcome.outcome === "missing") this.event({ type: "copy_released", id: fileId, bytes: copy.size });
+    } catch {
+      // 回收失败绝不能影响已完成文件：副本留待下次 space.ensure 按需回收，文件状态保持 completed。
+    }
   }
   private launch(file: FileRecord, accessReference: string, delivery: Delivery): void {
     const entry: PoolEntry = { fileId: file.id, shareId: file.shareId, controller: new AbortController(), done: Promise.resolve() };

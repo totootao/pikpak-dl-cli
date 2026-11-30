@@ -12,7 +12,7 @@ import { Engine } from "../../src/runtime/engine";
 import type { LocalFileSystem } from "../../src/platform/files";
 
 // 引擎与运行时会话测试共用的假 PikPak 服务：分享两层目录、按容量拒绝转存、记录删除与转存次数。
-export async function engineFixture(files: LocalFileSystem, count = 2, sizes?: number[]) {
+export async function engineFixture(files: LocalFileSystem, count = 2, sizes?: number[], options?: import("../../src/runtime/engine").EngineOptions) {
   const root = await mkdtemp(join(tmpdir(), "pikpak-engine-test-")); const store = new Store(join(root, "db.sqlite"));
   const values = new Map<string, string>(); const secrets = { get: async (key: string) => values.get(key) ?? null,
     set: async (key: string, value: string) => { values.set(key, value); }, delete: async (key: string) => { values.delete(key); } };
@@ -61,7 +61,7 @@ export async function engineFixture(files: LocalFileSystem, count = 2, sizes?: n
     const start = Number(range[1]), end = Number(range[2]);
     return new Response(source.bytes.slice(start, end + 1), { status: 206, headers: { "content-range": `bytes ${start}-${end}/${source.size}` } });
   };
-  const engine = new Engine(store, secrets, new Drive(api, "account"), files, () => {}, fetch, async () => {});
+  const engine = new Engine(store, secrets, new Drive(api, "account"), files, () => {}, fetch, async () => {}, options);
   return { root, store, share, state, sources, engine, api, secrets, fetch, close: async () => { store.close(); await rm(root, { recursive: true, force: true }); } };
 }
 

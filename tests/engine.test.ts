@@ -19,7 +19,7 @@ let files: LocalFileSystem | undefined;
 const localFiles = () => files ??= systemFiles();
 afterAll(async () => { await files?.close(); });
 
-const fixture = (count?: number, sizes?: number[]) => engineFixture(localFiles(), count, sizes);
+const fixture = (count?: number, sizes?: number[], options?: import("../src/runtime/engine").EngineOptions) => engineFixture(localFiles(), count, sizes, options);
 
 test.if(nativeFiles)("分享总大小大于容量，逐文件转存、交付、按需回收，保留所有本地成果", async () => {
   const f = await fixture(); const signal = new AbortController().signal;
@@ -358,3 +358,27 @@ test.if(nativeFiles)("分段下载升级上报的限流走账号限流路径，�
   } finally { await f.close(); }
 }, 60000);
 
+
+test("省空间串行模式：容量强制为 1、presave 不预转存，普通模式不受影响", async () => {
+  const signal = new AbortController().signal;
+  const f = await fixture(2, [40, 40], { serialSave: true });
+  try {
+    // 串行模式强制单文件，且预转存循环直接让位给 step 串行驱动。
+    expect(f.engine.capacity()).toBe(1);
+    await f.engine.scan(signal);
+    expect(f.store.files("account").length).toBeGreaterThan(0);
+    expect(await f.engine.presave(signal)).toBe(false);
+    expect(f.state.saves).toBe(0); // 没有预转存发生
+  } finally { await f.close(); }
+});
+
+test("默认模式保持并发度与预转存行为（serialSave 关闭时无回归）", async () => {
+  const signal = new AbortController().signal;
+  const f = await fixture(2, [40, 40]);
+  try {
+    expect(f.engine.capacity()).toBe(1); // 免费账号 tier cap 仍为 1
+    await f.engine.scan(signal);
+    await f.engine.presave(signal);
+    expect(f.state.saves).toBeGreaterThan(0); // 默认模式仍会预转存
+  } finally { await f.close(); }
+});
