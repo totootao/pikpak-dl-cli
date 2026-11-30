@@ -1,0 +1,17 @@
+.git
+.github
+node_modules
+downloads
+*.log
+.DS_Store
+.env
+WEB_README.md
+README*.md
+docs
+openspec
+tests
+scripts
+.agents
+.claude
+AGENTS.md
+CLAUDE.md

@@ -14,8 +14,7 @@ type Config = {
   outputRoot: string;
 };
 
-const STATE_DIR = join(homedir(), ".pikpak-web");
-const CONFIG_FILE = join(STATE_DIR, "config.json");
+const DEFAULT_BASE = join(homedir(), ".pikpak-web");
 
 function randomPassword(): string {
   // 12 位易读随机密码（去掉易混淆字符）。
@@ -25,14 +24,20 @@ function randomPassword(): string {
 }
 
 async function loadConfig(): Promise<Config> {
-  await mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
+  // stateDir 决定 base：默认 ~/.pikpak-web/state；容器里设 WEB_STATE_DIR=/data/state 时，
+  // config.json 落在 /data/config.json，与状态/凭证同处一个 volume，重启后密码与会话不丢。
+  const stateDirRaw = process.env.WEB_STATE_DIR || join(DEFAULT_BASE, "state");
+  const stateDir = isAbsolute(stateDirRaw) ? stateDirRaw : resolve(process.cwd(), stateDirRaw);
+  const base = dirname(stateDir);
+  const configFile = process.env.WEB_CONFIG_FILE ? resolve(process.env.WEB_CONFIG_FILE) : join(base, "config.json");
+  await mkdir(base, { recursive: true, mode: 0o700 });
   let saved: Partial<Config> = {};
-  try { saved = JSON.parse(await readFile(CONFIG_FILE, "utf8")); } catch {}
+  try { saved = JSON.parse(await readFile(configFile, "utf8")); } catch {}
 
   let password = process.env.WEB_PASSWORD || saved.password;
   if (!password) {
     password = randomPassword();
-    console.log(`\n  首次启动，已生成 Web 登录密码：${password}\n  （-password 环境变量或 config.json 可修改）\n`);
+    console.log(`\n  首次启动，已生成 Web 登录密码：${password}\n  （WEB_PASSWORD 环境变量或 config.json 可修改）\n`);
   }
   const secret = process.env.WEB_SECRET || saved.secret || randomBytes(32).toString("hex");
   const outputRootRaw = process.env.WEB_OUTPUT || saved.outputRoot || join(homedir(), "Downloads", "PikPak");
@@ -43,10 +48,10 @@ async function loadConfig(): Promise<Config> {
     port: Number(process.env.WEB_PORT || saved.port || 7788),
     password,
     secret,
-    stateDir: process.env.WEB_STATE_DIR || saved.stateDir || join(STATE_DIR, "state"),
+    stateDir,
     outputRoot,
   };
-  await writeFile(CONFIG_FILE, JSON.stringify({ ...config, password }, null, 2), { mode: 0o600 });
+  await writeFile(configFile, JSON.stringify({ ...config, password }, null, 2), { mode: 0o600 });
   return config;
 }
 
