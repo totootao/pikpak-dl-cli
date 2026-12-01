@@ -368,6 +368,20 @@ test.if(nativeFiles)("引擎按配置连接数走分段路径，进度单调增�
   } finally { await single.close(); }
 }, 60000);
 
+test.if(nativeFiles)("省空间串行模式仍按配置用多连接下载同一个文件", async () => {
+  const signal = new AbortController().signal;
+  const f = await fixture(1, [twoChunks], { serialSave: true }); f.state.limit = 10n ** 12n;
+  try {
+    expect(f.engine.capacity()).toBe(1);
+    for (let i = 0; i < 8 && await advance(f.engine, signal); i++) {}
+    const file = f.store.files("account")[0]!;
+    expect(file.state).toBe("completed");
+    expect(f.store.delivery("account", file.id)?.ranges?.mode).toBe("parallel");
+    expect(await readFile(f.store.delivery("account", file.id)!.targetPath)).toEqual(f.sources[0]!.bytes);
+    expect(f.state.deleted).toHaveLength(1);
+  } finally { await f.close(); }
+}, 60000);
+
 test.if(nativeFiles)("分段下载升级上报的限流走账号限流路径，不消耗回收、不删除云端副本", async () => {
   const signal = new AbortController().signal;
   const f = await fixture(1, [twoChunks]); f.state.limit = 10n ** 12n;

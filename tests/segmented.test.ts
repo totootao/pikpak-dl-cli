@@ -93,6 +93,30 @@ test("多连接下载完成：内容与摘要正确，每个分块只请求一�
   expect(f.store.file("account", f.file.id).state).toBe("downloading");
 });
 
+// NAS/fuse 上 fsync 后第一次读回可能拿到旧页；重试后应并入前缀，不该丢弃整个分块或让进度回退。
+class StaleReadFile extends MemoryFile {
+  staleReads = 0;
+  constructor(private readonly staleAt: bigint, private readonly staleBytes: number) { super(); }
+  override async read(position: bigint, length: number) {
+    if (position === this.staleAt && this.staleReads < 1) {
+      this.staleReads++;
+      return new Uint8Array(Math.min(length, this.staleBytes));
+    }
+    return super.read(position, length);
+  }
+}
+
+test("读回短暂旧页时重试后并入前缀，进度单调不回退", async () => {
+  const content = bytes(2 * S + 123), f = await setup(content);
+  const local = new StaleReadFile(BigInt(S), 524288), server = cdn(content);
+  const job = run(f, local, server.http, 1);
+  expect(await job.result).toEqual(f.digest);
+  expect(local.data).toEqual(content);
+  expect(local.staleReads).toBe(1);
+  for (let index = 1; index < job.progress.length; index++) expect(job.progress[index]! >= job.progress[index - 1]!).toBe(true);
+  expect(stored(f)).toMatchObject({ checkpoint: BigInt(content.length), ranges: { mode: "parallel", ranges: [] } });
+});
+
 // 持久化模拟：sync 时把内容记为已落盘；崩溃后文件只剩已落盘的内容，之后的读写全部失败。
 class CrashingFile extends MemoryFile {
   durable = new Uint8Array(0); syncCount = 0; crashed = false;
@@ -141,16 +165,17 @@ test("在 sync 前、sync 后事务前、事务后崩溃：检查点从不声明
 test("读回摘要与接收时不符：只丢弃该分块并重新下载，坏数据不进入顺序哈希器", async () => {
   const content = bytes(3 * S + 123, 3), f = await setup(content), server = cdn(content);
   class FlakyRead extends MemoryFile {
-    flipped = false;
+    // 读回重试最多 3 次：这里连续 4 次读到坏数据，模拟真实落盘损坏而不是一次读路径抖动。
+    flips = 0;
     override async read(position: bigint, length: number) {
       const data = await super.read(position, length);
-      if (!this.flipped && position === CHUNK_SIZE) { this.flipped = true; data[0] = data[0]! ^ 0xff; }
+      if (this.flips < 4 && position === CHUNK_SIZE) { this.flips++; data[0] = data[0]! ^ 0xff; }
       return data;
     }
   }
   const local = new FlakyRead();
   expect(await run(f, local, server.http, 3).result).toEqual(f.digest);
-  expect(local.flipped).toBe(true);
+  expect(local.flips).toBe(4);
   expect(server.requests.filter(([start]) => start === S)).toHaveLength(2);
 });
 

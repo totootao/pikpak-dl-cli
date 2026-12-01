@@ -520,6 +520,8 @@ export class Engine {
         delivery = async (local, taskSignal) => {
           this.event({ type: "downloading", id: target.id });
           const remembered = this.concurrency.get(account);
+          // 省空间模式只串行化「文件」：同一文件仍按配置的多连接 Range 下载，
+          // 各连接写入同一个 .pikpak-part 的不同偏移，完成后统一读回校验再发布。
           await download(this.store, account, target, remote, local, () => this.drive.file(remote.remoteId, taskSignal), taskSignal, bytes => {
             const now = Date.now();
             if (now - (this.progressAt.get(target.id) ?? 0) >= 250) { this.progressAt.set(target.id, now); this.event({ type: "progress", id: target.id, bytes, size: target.size }); }

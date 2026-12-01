@@ -13,6 +13,8 @@ const SAVE_EVERY = 4n * 1048576n, READ = BigInt(READ_BLOCK);
 const CHUNK_FAILURES = 3, FILE_FAILURES = 6, RETRY_PAUSE_MS = 500;
 // 限流自适应（决策 7）：冷却时间取 Retry-After 并限制在 1–60 秒，缺省 5 秒；连续完成 16 个分块后恢复 1 个连接。
 const COOLDOWN_DEFAULT_MS = 5_000, COOLDOWN_MAX_MS = 60_000, RECOVER_AFTER = 16, FORBIDDEN_PAUSE_MS = 2_000;
+// NAS/fuse 读回重试：fsync 返回后网络挂载可能仍有短暂旧页，重试几次再判定分块损坏。
+const READBACK_RETRIES = 3, READBACK_RETRY_MS = 200;
 
 // Range 异常（服务端忽略范围、Content-Range 不符、内容编码或响应体超出范围）：协调器停止全部连接，
 // 持久化顺序模式并从头开始，由调用方改走顺序路径（决策 8）。
@@ -70,7 +72,11 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
   const window = Math.min(2 * options.connections, MAX_RANGES);
   const { plan, hasher } = await reconcileSegments(store, accountId, file, local, window, signal);
   if (store.file(accountId, file.id).state !== "downloading") store.transition(accountId, file.id, "downloading");
-  options.progress(plan.received());
+  // 进度只上报单调增长值：分块读回重试或个别分块重下时不让界面回退；
+  // 真正从头重下会重新进入本函数并重置基准。
+  let reported = 0n;
+  const report = () => { const bytes = plan.received(); if (bytes > reported) { reported = bytes; options.progress(bytes); } };
+  report();
 
   const now = options.now ?? Date.now;
   const gate = new ConnectionGate(options.connections, now, options.startConnections ?? options.connections);
@@ -79,6 +85,13 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
   const active = new Set<Promise<void>>();
   let failure: unknown = null, unsaved = 0n;
   const fail = (error: unknown) => { if (failure === null) { failure = error; stop.abort(error); } };
+  // 等待以短间隔轮询闸门：冷却与慢启动按注入的时钟计算，不直接按其差值睡眠。
+  // 计时结束时摘掉中断监听器：主循环每 10–100 ms 等待一次，留着不摘会在整个文件的下载期间越积越多。
+  const pause = (ms: number) => new Promise<void>(resolve => {
+    const done = () => { clearTimeout(timer); combined.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    combined.addEventListener("abort", done, { once: true });
+  });
 
   // 保存周期（决策 4）：取区间快照 → sync → 把快照中已完成的队头分块读回、核对并并入前缀 → 一条语句写入任务库。
   // 快照只包含写入已返回的数据，之后的写入不在本次声明之内。同一时刻只有一次保存，期间的请求合并为下一次。
@@ -92,11 +105,27 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
       const entry = snapshot.find(range => range.offset === head!.start);
       if (!entry || entry.bytes !== chunkLength(head)) break;
       // 先读进内存再核对，摘要不符时顺序哈希器不需要回滚。
-      const parts: Uint8Array[] = [];
-      try { await readInto(local, head.start, head.end, bytes => { parts.push(bytes); }, combined); } catch { break; }
-      const data = Buffer.concat(parts);
+      // NAS/fuse 上 fsync 后可能短暂读到旧页：重试几次再判定分块损坏，避免已落盘的 8 MiB 被丢弃、进度回退。
+      let data: Buffer | null = null;
+      for (let attempt = 0; attempt <= READBACK_RETRIES && !combined.aborted; attempt++) {
+        const parts: Uint8Array[] = [];
+        let readable = true;
+        try { await readInto(local, head.start, head.end, bytes => { parts.push(bytes); }, combined); } catch { readable = false; }
+        if (!readable) {
+          if (attempt === READBACK_RETRIES) break;
+          await pause(READBACK_RETRY_MS * (attempt + 1));
+          continue;
+        }
+        data = Buffer.concat(parts);
+        if (createHash("sha256").update(data).digest("hex") === entry.sha256) break;
+        data = null;
+        if (attempt === READBACK_RETRIES) break;
+        await local.sync().catch(() => {});
+        await pause(READBACK_RETRY_MS * (attempt + 1));
+      }
+      if (combined.aborted) break;
+      if (!data) { plan.discard(head); break; }
       snapshot.splice(snapshot.indexOf(entry), 1);
-      if (createHash("sha256").update(data).digest("hex") !== entry.sha256) { plan.discard(head); break; }
       hasher.update(data); plan.advance(head);
     }
     store.checkpoint(accountId, file.id, plan.prefix, hasher.prefixDigest(),
@@ -136,7 +165,7 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
         ...(options.headerTimeoutMs === undefined ? {} : { headerTimeoutMs: options.headerTimeoutMs }),
         ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
         onAccepted: () => { gate.confirmProbe(); options.lease.succeeded(); },
-        onBytes: count => { unsaved += BigInt(count); options.progress(plan.received()); if (unsaved >= SAVE_EVERY) requestSave(); } });
+        onBytes: count => { unsaved += BigInt(count); report(); if (unsaved >= SAVE_EVERY) requestSave(); } });
       plan.release(chunk);
       if (outcome.kind === "complete") { completed(chunk); return; }
       if (outcome.kind === "ignored") { await outcome.response.body?.cancel().catch(() => {}); throw new SequentialFallback(); }
@@ -157,14 +186,6 @@ export async function downloadSegmented(options: SegmentedDownload): Promise<{ g
       else fail(error);
     }
   };
-  // 等待以短间隔轮询闸门：冷却与慢启动按注入的时钟计算，不直接按其差值睡眠。
-  // 计时结束时摘掉中断监听器：主循环每 10–100 ms 等待一次，留着不摘会在整个文件的下载期间越积越多。
-  const pause = (ms: number) => new Promise<void>(resolve => {
-    const done = () => { clearTimeout(timer); combined.removeEventListener("abort", done); resolve(); };
-    const timer = setTimeout(done, ms);
-    combined.addEventListener("abort", done, { once: true });
-  });
-
   try {
     while (!plan.finished && failure === null && !signal.aborted) {
       for (let chunk: Chunk | null; gate.canStart(active.size, plan.remaining()) && (chunk = plan.claim());) {

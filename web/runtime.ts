@@ -21,7 +21,7 @@ import { AppError } from "../src/errors";
 import { FileSecrets } from "./secrets";
 import { CaptchaManager } from "./captcha";
 import { saveActiveFiles } from "../src/runtime/active-files";
-import { saveConnections } from "../src/download/connections";
+import { ensureMultiConnections } from "../src/download/connections";
 import type { Transport } from "../src/pikpak/protocol";
 
 // 网页端签发的 refresh_token 只能用「网页 client」刷新（client_id 与 token 绑定）。
@@ -233,10 +233,10 @@ export class WebRuntime {
     this.store.ensureAccount(accountId);
     this.store.setConfig("active_account", accountId);
     this.store.clearAuthenticationPause(accountId);
-    // 单任务串行：同时只下载 1 个文件，且单连接顺序下载。
-    // NAS/网络挂载上分段并发乱序写会让读回校验误判、进度反复回退，故连接数固定为 1。
+    // 单任务串行：同时只下载 1 个文件，云盘只保留 1 份副本；
+    // 同一个文件使用多连接 Range 并行下载，全部写入同一个 .pikpak-part。
     saveActiveFiles(this.store, 1);
-    saveConnections(this.store, 1);
+    ensureMultiConnections(this.store);
     this.accountId = accountId;
     // 预热 captcha token：drive API（扫描/列目录）必须带有效的 X-Captcha-Token。
     await this.ensureCaptcha(accountId);

@@ -8,11 +8,15 @@ export function parseConnections(value: string): number | null { return /^[1-8]$
 export function configuredConnections(store: Pick<Store, "config">): number {
   return parseConnections(store.config("download_connections") ?? "") ?? DEFAULT_CONNECTIONS;
 }
-// 省空间串行模式（Web/NAS）强制单连接顺序下载：分段并发在 fuse/网络挂载上乱序写，
-// 读回校验容易把尚未落盘的块判为不符并回退。该模式稳定性优先，连接数固定为 1，忽略配置值。
-// 非串行模式仍读用户配置，CLI 默认行为不变。
-export function effectiveConnections(store: Pick<Store, "config">, serialSave: boolean): number {
-  return serialSave ? 1 : configuredConnections(store);
+// serialSave 只限制「同时下载 1 个文件」和云盘只保留 1 份副本；同一个文件仍按配置使用多连接 Range 下载。
+// 旧版本 Web 会把连接数写成 1；保留第二个参数只为兼容调用方，不再强制单连接。
+export function effectiveConnections(store: Pick<Store, "config">, _serialSave?: boolean): number {
+  return configuredConnections(store);
+}
+// Web 启动时把遗留的强制单连接升级为默认 4；用户显式配置的其他值保持不变。
+export function ensureMultiConnections(store: Pick<Store, "config" | "setConfig">): number {
+  const value = store.config("download_connections");
+  return parseConnections(value ?? "") === 1 ? saveConnections(store, DEFAULT_CONNECTIONS) : configuredConnections(store);
 }
 // 超出 1–8、非整数或带多余字符的值一律拒绝，原值保持不变。
 export function saveConnections(store: Pick<Store, "setConfig">, value: number | string): number {
