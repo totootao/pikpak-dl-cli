@@ -120,6 +120,40 @@ test("会话记录保存授权范围，刷新响应不带范围时沿用；账�
   await manager.logout(); expect(await manager.scopes()).toBe(null);
 });
 
+test("多账号会话并存：登录第二个账号不顶掉第一个，各自独立刷新", async () => {
+  const secrets = new Secrets();
+  const calls: string[] = [];
+  const http: Transport = async (url, init) => {
+    if (url.endsWith("/auth/token")) {
+      const body = new URLSearchParams(String(init.body ?? ""));
+      const account = String(body.get("refresh_token") ?? "").replace(/^refresh-/, "");
+      calls.push("refresh:" + account);
+      return Response.json({ access_token: "new-" + account, refresh_token: "refresh-" + account, expires_in: 3600, token_type: "Bearer" });
+    }
+    if (url.endsWith("/user/me")) {
+      const auth = (new Headers(init.headers).get("authorization") ?? "").replace(/^Bearer\s+/, "");
+      return Response.json({ sub: auth.replace(/^new-/, "") });
+    }
+    if (url.endsWith("/about")) return Response.json({ quota: {} });
+    throw Error("unexpected test route");
+  };
+  await secrets.set("openid-client.v1", JSON.stringify(client));
+  const manager = new SessionManager(secrets, http);
+  await manager.accept({ accessToken: "account-a", refreshToken: "refresh-account-a", expiresIn: 0 }, client);
+  await manager.accept({ accessToken: "account-b", refreshToken: "refresh-account-b", expiresIn: 0 }, client);
+
+  expect((await manager.accounts()).sort()).toEqual(["account-a", "account-b"]);
+  // 两个账号都向各自专属的账号字段取值，不共享 session.current。
+  expect(await manager.access("account-a")).toBe("new-account-a");
+  expect(await manager.access("account-b")).toBe("new-account-b");
+  expect(calls.sort()).toEqual(["refresh:account-a", "refresh:account-b"]);
+
+  await manager.forget("account-a");
+  expect(await manager.accounts()).toEqual(["account-b"]);
+  expect(await manager.access("account-b")).toBe("new-account-b");
+  expect(JSON.parse((await secrets.get("session.current"))!).accountId).toBe("account-b");
+});
+
 test("账号不匹配阻止写入，权限拒绝暂停且不盲目重发写请求", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pikpak-auth-test-")); const store = new Store(join(dir, "db.sqlite"));
   try {

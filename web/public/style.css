@@ -119,3 +119,16 @@ hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
   .brand span:last-child { display: none; }
   .job-meta { flex-wrap: wrap; gap: 8px; }
 }
+
+/* 多账号 */
+select { width: 100%; padding: 9px 12px; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+.account-bar { margin-bottom: 16px; }
+.account-list { display: flex; flex-direction: column; gap: 8px; }
+.account-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.account-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.account-name { font-weight: 600; font-size: 13px; }
+.account-id, .job-account { color: var(--muted); font-family: monospace; font-size: 11px; }
+.account-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.account-actions button { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 4px 10px; font-size: 12px; }
+.account-actions button:hover { color: var(--text); border-color: var(--accent); }
+.account-actions button.btn-danger:hover { color: #ff6b6b; border-color: #ff6b6b; }

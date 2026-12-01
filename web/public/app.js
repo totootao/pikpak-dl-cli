@@ -1,6 +1,8 @@
 const $ = id => document.getElementById(id);
 let eventCursor = 0;
 let pollTimer = null;
+let accounts = [];
+let activeAccount = null;
 
 function toast(msg, ms = 3000) {
   const el = $('toast');
@@ -64,29 +66,78 @@ const STATE_LABELS = {
   cancelled: ['已取消', 'st-wait'], pending: ['等待中', 'st-wait'],
 };
 
+function accountLabel(a) {
+  const name = a.name || a.email || a.id;
+  return `${name}（${a.id.slice(0, 8)}…）`;
+}
+
+async function loadAccounts() {
+  const data = await api('/api/accounts');
+  accounts = data.accounts || [];
+  activeAccount = data.active || (accounts[0] && accounts[0].id) || null;
+
+  const chip = $('accountChip');
+  if (accounts.length) { chip.textContent = `${accounts.length} 个账号`; chip.classList.add('chip-ok'); }
+  else { chip.textContent = '未配置账号'; chip.classList.remove('chip-ok'); }
+
+  // 提交账号下拉：默认选中当前账号；切换时记住选择。
+  const submit = $('submitAccount');
+  const keepSubmit = accounts.some(a => a.id === submit.value) ? submit.value : activeAccount;
+  submit.innerHTML = accounts.map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(accountLabel(a))}${a.id === activeAccount ? ' · 默认' : ''}</option>`).join('');
+  if (keepSubmit) submit.value = keepSubmit;
+
+  // 任务筛选下拉：保留当前筛选。
+  const filter = $('filterAccount');
+  const keepFilter = filter.value;
+  filter.innerHTML = '<option value="">全部账号</option>' + accounts.map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(accountLabel(a))}</option>`).join('');
+  if (keepFilter && accounts.some(a => a.id === keepFilter)) filter.value = keepFilter;
+
+  // 首页账号概览 + 设置页账号列表。
+  const html = accounts.map(a => `
+    <div class="account-item">
+      <div class="account-info">
+        <span class="account-name">${escapeHtml(a.name || a.email || '未命名账号')}</span>
+        <span class="account-id">${escapeHtml(a.id.slice(0, 12))}…</span>
+        ${a.id === activeAccount ? '<span class="badge">默认</span>' : ''}
+      </div>
+      <div class="account-actions">
+        ${a.id === activeAccount ? '' : `<button onclick="setDefaultAccount('${escapeHtml(a.id)}')">设为默认</button>`}
+        <button class="btn-danger" onclick="removeAccount('${escapeHtml(a.id)}')">移除</button>
+      </div>
+    </div>`).join('');
+  const empty = '<div class="empty">还没有配置账号</div>';
+  $('accountBar').classList.toggle('hidden', accounts.length === 0);
+  $('accountCount').textContent = accounts.length + ' 个';
+  $('accountList').innerHTML = html || empty;
+  $('settingsAccounts').innerHTML = html || empty;
+  return accounts;
+}
+
 async function loadStatus() {
   const data = await api('/api/status');
-  const chip = $('accountChip');
-  if (data.account) { chip.textContent = '账号 ' + data.account.slice(0, 10) + '…'; chip.classList.add('chip-ok'); }
-  else { chip.textContent = '未配置账号'; chip.classList.remove('chip-ok'); }
+  await loadAccounts();
   $('setupBanner').classList.toggle('hidden', data.ready);
   $('submitBtn').disabled = !data.ready;
   $('submitHint').textContent = data.ready ? '' : '请先配置 PikPak 凭证';
 }
 
 async function loadJobs() {
-  const data = await api('/api/jobs');
+  const filter = $('filterAccount') ? $('filterAccount').value : '';
+  const data = await api('/api/jobs' + (filter ? '?account=' + encodeURIComponent(filter) : ''));
   const list = $('jobList');
   if (!data.jobs || !data.jobs.length) { list.innerHTML = '<div class="empty">暂无任务</div>'; return; }
   list.innerHTML = data.jobs.map(j => {
     const [label, cls] = STATE_LABELS[j.state] || [j.state, 'st-wait'];
     const pct = Math.max(0, Math.min(100, j.percent));
+    const acc = accounts.find(a => a.id === j.accountId);
+    const accText = acc ? accountLabel(acc) : (j.accountId || '').slice(0, 8);
     return `<div class="job">
       <div class="job-top">
         <div class="job-title" title="${escapeHtml(j.title || j.shareId)}">${escapeHtml(j.title || ('分享 ' + j.shareId.slice(0, 8)))}</div>
         <span class="status ${cls}">${label}</span>
       </div>
       <div class="job-meta">
+        <span class="job-account">账号 ${escapeHtml(accText)}</span>
         <span>${j.completed}/${j.files} 个文件</span>
         <span>${fmtBytes(j.bytes)} / ${fmtBytes(j.size)}</span>
         <span class="job-id">${j.id}</span>
@@ -103,6 +154,20 @@ async function loadJobs() {
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
+
+// 多账号操作：设为默认、移除单个账号（其他账号不受影响）。
+async function setDefaultAccount(id) {
+  const data = await api(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: 'POST' });
+  if (data.ok) { toast('已切换默认账号'); loadStatus(); loadJobs(); }
+  else toast('切换失败：' + (data.reason || '未知错误'));
+}
+
+async function removeAccount(id) {
+  if (!confirm('确定移除这个账号？只会删除本容器的凭证与任务调度，不会删除云盘和已下载文件。')) return;
+  const data = await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (data.ok) { toast('已移除账号'); loadStatus(); loadJobs(); }
+  else toast('移除失败：' + (data.reason || '未知错误'));
+}
 
 async function jobAction(id, action) {
   if (action === 'retry') {
@@ -145,7 +210,8 @@ $('submitBtn').addEventListener('click', async () => {
   const btn = $('submitBtn');
   btn.disabled = true; btn.textContent = '提交中…';
   try {
-    const data = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ text }) });
+    const accountId = $('submitAccount') ? $('submitAccount').value : '';
+    const data = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ text, accountId }) });
     const issues = data.issues || [];
     const issueHint = {
       unsupported_link: '链接格式不支持，请使用 mypikpak.com/s/... 的分享链接',
@@ -170,9 +236,10 @@ $('submitBtn').addEventListener('click', async () => {
 // 设置弹窗
 $('settingsBtn').addEventListener('click', async () => {
   $('settingsModal').classList.remove('hidden');
-  const data = await api('/api/credentials');
-  $('credStatus').textContent = data.configured ? '✓ 已配置 PikPak 凭证' : '未配置';
-  $('outputInput').value = data.outputRoot || '';
+    const data = await api('/api/credentials');
+    $('credStatus').textContent = data.configured ? `✓ 已配置 ${data.accounts.length} 个 PikPak 账号` : '未配置';
+    $('outputInput').value = data.outputRoot || '';
+    await loadAccounts();
 });
 $('setupGo').addEventListener('click', () => $('settingsBtn').click());
 $('closeSettings').addEventListener('click', () => $('settingsModal').classList.add('hidden'));
@@ -184,7 +251,7 @@ $('saveToken').addEventListener('click', async () => {
   const btn = $('saveToken'); btn.disabled = true; btn.textContent = '验证中…';
   try {
     const data = await api('/api/credentials', { method: 'POST', body: JSON.stringify({ refreshToken: token }) });
-    if (data.ok) { toast('凭证保存成功'); $('tokenInput').value = ''; $('credStatus').textContent = '✓ 已配置 PikPak 凭证'; loadStatus(); }
+    if (data.ok) { toast('账号已添加'); $('tokenInput').value = ''; $('credStatus').textContent = '✓ 账号已添加'; loadStatus(); }
     else toast(credentialError(data.reason), 12000);
   } catch (e) { toast(credentialError(e.message), 12000); }
   finally { btn.disabled = false; btn.textContent = '保存凭证'; }
@@ -198,9 +265,9 @@ $('loginBtn').addEventListener('click', async () => {
   try {
     const data = await api('/api/credentials/login', { method: 'POST', body: JSON.stringify({ username, password }) });
     if (data.ok) {
-      toast('登录成功，token 已自动配置并会持续续期');
+      toast('账号已添加，token 会自动续期');
       $('loginPass').value = '';
-      $('credStatus').textContent = '✓ 已配置 PikPak 凭证';
+      $('credStatus').textContent = '✓ 账号已添加';
       loadStatus();
     } else toast(credentialError(data.reason), 12000);
   } catch (e) { toast(credentialError(e.message), 12000); }
@@ -215,11 +282,12 @@ $('saveOutput').addEventListener('click', async () => {
 });
 
 $('clearCreds').addEventListener('click', async () => {
-  if (!confirm('确定清除 PikPak 凭证？之后需要重新填写才能下载。')) return;
+  if (!confirm('确定清除全部 PikPak 账号凭证？之后需要重新添加才能下载。')) return;
   const data = await api('/api/credentials/clear', { method: 'POST' });
-  if (data.ok) { toast('已清除'); $('credStatus').textContent = '未配置'; loadStatus(); }
+  if (data.ok) { toast('已清除全部账号'); $('credStatus').textContent = '未配置'; loadStatus(); loadJobs(); }
 });
 
+$('filterAccount').addEventListener('change', () => loadJobs());
 $('refreshBtn').addEventListener('click', () => { loadJobs(); loadEvents(); });
 $('logoutBtn').addEventListener('click', async () => { await api('/api/logout', { method: 'POST' }); location.href = '/login.html'; });
 

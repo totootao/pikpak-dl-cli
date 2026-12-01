@@ -119,11 +119,27 @@ export async function createServer(options: ServerOptions) {
     if (path === "/login.html" || path === "/login") return new Response(null, { status: 302, headers: { Location: "/" } });
 
     // ===== 以下接口均需登录 =====
-    if (path === "/api/status") return json(runtime.status());
-    if (path === "/api/account" && method === "GET") return json({ account: runtime.account() });
+    if (path === "/api/status") return json(await runtime.status());
+    // 账号列表与当前默认账号（提交任务时未指定账号则用它）。
+    if (path === "/api/accounts" && method === "GET") {
+      return json({ accounts: await runtime.accounts(), active: (await runtime.status()).account });
+    }
+    // 切换默认账号。
+    const activateMatch = /^\/api\/accounts\/([^/]+)\/activate$/.exec(path);
+    if (activateMatch && method === "POST") {
+      try { await runtime.activateAccount(decodeURIComponent(activateMatch[1]!)); return json({ ok: true }); }
+      catch (error) { return json({ ok: false, reason: (error as any)?.message ?? "activate_failed" }, 400); }
+    }
+    // 删除单个账号（停掉它的引擎、删掉会话，其他账号继续运行）。
+    const accountMatch = /^\/api\/accounts\/([^/]+)$/.exec(path);
+    if (accountMatch && method === "DELETE") {
+      try { await runtime.clearCredentials(decodeURIComponent(accountMatch[1]!)); return json({ ok: true }); }
+      catch (error) { return json({ ok: false, reason: (error as any)?.message ?? "delete_failed" }, 400); }
+    }
+    if (path === "/api/account" && method === "GET") return json({ account: (await runtime.status()).account });
 
     if (path === "/api/credentials" && method === "GET") {
-      return json({ configured: runtime.hasCredentials(), ready: runtime.credentialsReady(), outputRoot: runtime.getOutputRoot() });
+      return json({ configured: runtime.hasCredentials(), ready: runtime.credentialsReady(), outputRoot: runtime.getOutputRoot(), accounts: await runtime.accounts() });
     }
 
     if (path === "/api/credentials" && method === "POST") {
@@ -159,7 +175,10 @@ export async function createServer(options: ServerOptions) {
     }
 
     if (path === "/api/credentials/clear" && method === "POST") {
-      try { await runtime.clearCredentials(); return json({ ok: true }); }
+      let body: any = {};
+      try { body = await request.json(); } catch {}
+      const accountId = typeof body.accountId === "string" && body.accountId ? body.accountId : undefined;
+      try { await runtime.clearCredentials(accountId); return json({ ok: true }); }
       catch (error) { return json({ ok: false, reason: (error as any)?.message ?? "clear_failed" }, 400); }
     }
 
@@ -176,15 +195,19 @@ export async function createServer(options: ServerOptions) {
       } catch (error) { return json({ ok: false, reason: (error as any)?.message ?? "invalid_path" }, 400); }
     }
 
-    if (path === "/api/jobs" && method === "GET") return json({ jobs: runtime.jobs() });
+    if (path === "/api/jobs" && method === "GET") {
+      const account = url.searchParams.get("account") ?? undefined;
+      return json({ jobs: runtime.jobs(account) });
+    }
 
     if (path === "/api/jobs" && method === "POST") {
       let body: any = {};
       try { body = await request.json(); } catch {}
       const text = String(body.text ?? "").trim();
       if (!text) return json({ ok: false, reason: "empty_input" }, 400);
+      const accountId = typeof body.accountId === "string" && body.accountId ? body.accountId : undefined;
       try {
-        const result = await runtime.submit(text);
+        const result = await runtime.submit(text, accountId);
         return json(result, result.ok ? 200 : 400);
       } catch (error) {
         return json({ ok: false, reason: (error as any)?.message ?? "submit_failed" }, 400);

@@ -38,11 +38,22 @@ export class FileSecrets implements SecretStore {
     delete this.bag[reference];
     await this.persist();
   }
-  // Web 专用：查看是否已配置 PikPak 凭证（不暴露明文）。
-  hasCredentials(): boolean { return Boolean(this.bag["session.current"]); }
-  // Web 专用：彻底清除 PikPak 凭证。
+  // Web 专用：查看是否已配置任意 PikPak 账号（不暴露明文）。
+  hasCredentials(): boolean {
+    return Object.keys(this.bag).some(k => k === "session.current" || k.startsWith("session.account."));
+  }
+  // Web 专用：账号索引（只列 ID，不暴露 token）。
+  accountIds(): string[] {
+    try {
+      const parsed: unknown = JSON.parse(this.bag["session.accounts"] ?? "[]");
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
+    } catch { return []; }
+  }
+  // Web 专用：彻底清除所有 PikPak 账号凭证。
   async clearCredentials(): Promise<void> {
-    const refs = Object.keys(this.bag).filter(k => k === "session.current" || k === "session.pending" || k === "openid-client.v1"
+    const refs = Object.keys(this.bag).filter(k => k === "session.current" || k === "session.pending" || k === "session.accounts"
+      || k.startsWith("session.account.") || k.startsWith("session.pending.")
+      || k === "openid-client.v1"
       || /^session\.[0-9a-f-]{36}\.(access|refresh)$/.test(k) || /^share\.[0-9a-f-]{36}$/.test(k));
     for (const ref of refs) delete this.bag[ref];
     await this.persist();

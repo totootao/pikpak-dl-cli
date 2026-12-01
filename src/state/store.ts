@@ -256,6 +256,10 @@ export class Store {
     this.run("INSERT INTO name_reservations VALUES(?,?,?,?,?)", file.shareId, parentId, folded, fileId, name); return true;
   }
 
+  // 多账号路由：按任务 ID 反查所属账号，便于 API 不带 accountId 时定位。
+  accountOfShare(id: string): string | null {
+    return this.get<{ accountId: string }>("SELECT account_id AS accountId FROM shares WHERE id=?", id)?.accountId ?? null;
+  }
   share(accountId: string, id: string): Share {
     const row = this.get<ShareRow>(`SELECT ${shareColumns} FROM shares WHERE id=? AND account_id=?`, id, accountId);
     if (!row) throw new AppError("account_mismatch");

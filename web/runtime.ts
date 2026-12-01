@@ -40,38 +40,55 @@ const WEB_CLIENT = {
 // PikPak 要求 device_id 为 32 位小写十六进制（网页取 localStorage.deviceid 末段前 32 字符）。
 // 带横杠的 UUID 会导致签名验证失败（invalid captcha_sign），务必保持 32 hex 格式。
 const DEVICE_ID = "57bef3c6f3614bc487cc39c458ee7f5c";
-// captcha token 由 activate() 建立并预热；drive 请求自动带上当前 token。
-let captcha: CaptchaManager | null = null;
+// captcha token 按账号隔离：每个账号有自己的 token 链和版本号。
+// 共用一个实例会让 A 的 code=9 刷新把 B 的链也推进，导致两个账号交替 captcha_invalid。
+const captchas = new Map<string, CaptchaManager>();
+function captchaFor(accountId: string): CaptchaManager {
+  let value = captchas.get(accountId);
+  if (!value) { value = new CaptchaManager(apiTransport, DEVICE_ID); captchas.set(accountId, value); }
+  return value;
+}
+function forgetCaptcha(accountId: string): void { captchas.delete(accountId); }
+
+// 认证请求（登录/刷新/captcha init）不带 drive 的 X-Captcha-Token，用无账号 transport。
 const apiTransport: Transport = async (input, init) => {
-  const send = () => {
-    const headers = new Headers(init?.headers ?? {});
-    if (!headers.has("User-Agent")) headers.set("User-Agent", "okhttp/4.9.0");
-    headers.set("X-Device-ID", DEVICE_ID);
-    // drive API 必须带 X-Captcha-Token（error_code 9 = captcha_invalid）。
-    // 调用方若已显式提供则尊重它（刷新请求会带旧 token）；否则注入缓存的当前值。
-    if (!headers.has("X-Captcha-Token") && captcha?.current()) headers.set("X-Captcha-Token", captcha.current());
-    return fetch(input, { ...init, headers });
-  };
-  const isDrive = String(input).includes("api-drive.mypikpak.com");
-  // 记录本次请求实际使用的令牌版本。并发请求同时收到 code=9 时，只有第一个版本最新者真正刷新；
-  // 其余请求发现令牌版本已前进，直接用新令牌重放，避免链式 token 互相挤掉造成刷新风暴。
-  const usedRevision = captcha?.currentRevision() ?? 0;
-  const first = await send();
-  if (!isDrive || !captcha || first.status !== 400) return first;
-  // 检测 captcha_invalid（error_code 9）：刷新 token 后用新 token 重放一次。
-  let body: Record<string, unknown> = {};
-  try { body = (await first.clone().json()) as Record<string, unknown>; } catch { return first; }
-  const code = body.error_code;
-  if (code !== 9 && body.error !== "captcha_invalid") return first;
-  const { token, refreshed } = await captcha.refreshIfStale(usedRevision);
-  console.log(refreshed ? "[captcha] code=9 令牌失效，刷新后重试" : `[captcha] 令牌已由并发请求刷新，直接用新令牌重放（rev=${usedRevision}→${captcha.currentRevision()}）`);
-  // 用刷新后的令牌重放：显式提供 token，避免 send() 再次读取已被其他请求更新的 current()。
   const headers = new Headers(init?.headers ?? {});
   if (!headers.has("User-Agent")) headers.set("User-Agent", "okhttp/4.9.0");
   headers.set("X-Device-ID", DEVICE_ID);
-  headers.set("X-Captcha-Token", token);
   return fetch(input, { ...init, headers });
 };
+
+// drive 请求按账号注入 captcha token；code=9 时只刷新该账号自己的令牌链。
+function createAccountTransport(accountId: string): Transport {
+  return async (input, init) => {
+    const captcha = captchaFor(accountId);
+    const send = (token?: string) => {
+      const headers = new Headers(init?.headers ?? {});
+      if (!headers.has("User-Agent")) headers.set("User-Agent", "okhttp/4.9.0");
+      headers.set("X-Device-ID", DEVICE_ID);
+      const chosen = token ?? (init?.headers instanceof Headers ? init.headers.get("X-Captcha-Token") : null);
+      if (chosen) headers.set("X-Captcha-Token", chosen);
+      else if (!headers.has("X-Captcha-Token") && captcha.current()) headers.set("X-Captcha-Token", captcha.current());
+      return fetch(input, { ...init, headers });
+    };
+    const isDrive = String(input).includes("api-drive.mypikpak.com");
+    // 记录本次请求实际使用的令牌版本。并发请求同时收到 code=9 时，只有第一个版本最新者真正刷新；
+    // 其余请求发现令牌版本已前进，直接用新令牌重放，避免链式 token 互相挤掉造成刷新风暴。
+    const usedRevision = captcha.currentRevision();
+    const first = await send();
+    if (!isDrive || first.status !== 400) return first;
+    // 检测 captcha_invalid（error_code 9）：刷新该账号的 token 后重放一次。
+    let body: Record<string, unknown> = {};
+    try { body = (await first.clone().json()) as Record<string, unknown>; } catch { return first; }
+    const code = body.error_code;
+    if (code !== 9 && body.error !== "captcha_invalid") return first;
+    const { token, refreshed } = await captcha.refreshIfStale(usedRevision);
+    console.log(refreshed ? `[captcha][${accountId.slice(0, 8)}] code=9 令牌失效，刷新后重试`
+      : `[captcha][${accountId.slice(0, 8)}] 令牌已由并发请求刷新，直接用新令牌重放（rev=${usedRevision}→${captcha.currentRevision()}）`);
+    // 用刷新后的令牌重放：显式提供 token，避免 send() 再次读取已被其他请求更新的 current()。
+    return send(token);
+  };
+}
 
 const AUTH_BASE = "https://user.mypikpak.com";
 
@@ -118,6 +135,7 @@ async function signInWithPassword(username: string, password: string): Promise<T
 
 export type JobView = {
   id: string;
+  accountId: string;
   shareId: string;
   title: string | null;
   state: string;
@@ -135,23 +153,29 @@ const dummyClipboard: Clipboard = {
   async close(): Promise<void> {},
 };
 
+// 每个账号一套独立的引擎、会话、传输层与中断控制器，并行运行互不干扰。
+type AccountRuntime = {
+  accountId: string;
+  session: RuntimeSession;
+  engine: Engine;
+  abort: AbortController;
+  running: Promise<void>;
+  transport: Transport;
+};
+
 export class WebRuntime {
   readonly secrets: FileSecrets;
   private store!: Store;
   private sessionManager!: SessionManager;
-  private drive!: Drive;
-  private client!: PikpakClient;
-  private session: RuntimeSession | null = null;
-  private engine: Engine | null = null;
-  private abort: AbortController | null = null;
-  private running: Promise<void> | null = null;
+  private readonly runtimes = new Map<string, AccountRuntime>();
   private listeners = new Set<(event: RuntimeEvent) => void>();
   private lock: { release(): void } | null = null;
   private eventLog: Array<{ at: string; type: string; text: string }> = [];
-  private started = false;
-  private accountId: string | null = null;
+  private activeAccountId: string | null = null;
   private outputRoot: string;
   private stateDir: string;
+
+  get started(): boolean { return this.runtimes.size > 0; }
 
   constructor(stateDir: string, outputRoot: string) {
     this.stateDir = stateDir;
@@ -166,6 +190,22 @@ export class WebRuntime {
     catch { /* 另一个实例持锁；仍以只读方式读取状态 */ }
     this.store = new Store(paths.database, !this.lock);
     this.sessionManager = new SessionManager(this.secrets, apiTransport);
+    // 触发旧版单会话迁移：把 session.current 升级为按账号索引，Web 的账号列表才有数据。
+    for (const id of await this.sessionManager.accounts()) this.store.ensureAccount(id);
+    const active = await this.activeAccount();
+    if (active) this.activeAccountId = active;
+  }
+
+  // 已配置账号列表；active_account 作为提交任务时的默认账号。
+  private async activeAccount(): Promise<string | null> {
+    const ids = await this.sessionManager.accounts();
+    if (!ids.length) return null;
+    const preferred = this.store.config("active_account");
+    if (preferred && ids.includes(preferred)) return preferred;
+    return ids[ids.length - 1]!;
+  }
+  private accountOfJob(id: string): string | null {
+    return this.store?.accountOfShare(id) ?? null;
   }
 
   // 用账号密码在容器内直接登录（走容器自己的网络/代理），自动获取并托管 token。
@@ -226,53 +266,60 @@ export class WebRuntime {
     const client = await this.sessionManager.client();
     const id = await identity(tokens.accessToken, apiTransport);
     await this.probeQuota(tokens.accessToken);
-    // 清掉旧会话后写入新会话。
-    await this.sessionManager.logout().catch(() => {});
+    // 只接受新会话，不再 logout：其他账号的 token 与任务必须保留。
     const accountId = await this.sessionManager.accept(
       { ...tokens, refreshToken: tokens.refreshToken ?? fallbackRefreshToken }, client);
     this.store.ensureAccount(accountId);
     this.store.setConfig("active_account", accountId);
     this.store.clearAuthenticationPause(accountId);
-    // 单任务串行：同时只下载 1 个文件，云盘只保留 1 份副本；
+    // 单任务串行：每个账号同时只下载 1 个文件，云盘只保留 1 份副本；
     // 同一个文件使用多连接 Range 并行下载，全部写入同一个 .pikpak-part。
     saveActiveFiles(this.store, 1);
     ensureMultiConnections(this.store);
-    this.accountId = accountId;
-    // 预热 captcha token：drive API（扫描/列目录）必须带有效的 X-Captcha-Token。
+    this.activeAccountId = accountId;
+    // 预热该账号自己的 captcha token：drive API（扫描/列目录）必须带有效的 X-Captcha-Token。
     await this.ensureCaptcha(accountId);
     const profile = await this.sessionManager.profile(accountId);
     return { accountId, profile };
   }
 
-  // 确保 captcha 管理器存在且已预热。容器重启后需按持久化的 accountId 重建。
+  // 确保该账号的 captcha 管理器存在且已预热。容器重启后按持久化账号重建。
   private async ensureCaptcha(accountId: string): Promise<void> {
-    const userId = accountId || this.store.config("active_account") || "";
-    if (!captcha) {
-      captcha = new CaptchaManager(apiTransport, DEVICE_ID);
-    }
-    captcha.setUserId(userId);
+    const captcha = captchaFor(accountId);
+    captcha.setUserId(accountId);
     if (captcha.current()) return;
     try {
       await captcha.refresh();
-      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: "验证码令牌已就绪" });
+      this.eventLog.push({ at: new Date().toISOString(), type: "info", text: `[${accountId.slice(0, 8)}] 验证码令牌已就绪` });
     } catch (err) {
       const msg = (err as Error)?.message ?? String(err);
-      console.log("[captcha] 预热失败：" + msg);
-      this.eventLog.push({ at: new Date().toISOString(), type: "warning", text: "验证码令牌预热失败：" + msg });
+      console.log(`[captcha][${accountId.slice(0, 8)}] 预热失败：` + msg);
+      this.eventLog.push({ at: new Date().toISOString(), type: "warning", text: `[${accountId.slice(0, 8)}] 验证码令牌预热失败：` + msg });
     }
   }
 
   hasCredentials(): boolean { return this.secrets.hasCredentials(); }
 
-  async clearCredentials(): Promise<void> {
+  // 清除全部账号凭证（保留兼容）或只清除指定账号。
+  async clearCredentials(accountId?: string): Promise<void> {
+    if (accountId) {
+      await this.stopRuntime(accountId);
+      await this.sessionManager.forget(accountId).catch(() => {});
+      forgetCaptcha(accountId);
+      const active = await this.activeAccount();
+      if (active) this.store.setConfig("active_account", active);
+      this.activeAccountId = active;
+      return;
+    }
     await this.stopRuntime();
     await this.sessionManager?.logout().catch(() => {});
     await this.secrets.clearCredentials();
-    this.accountId = null;
+    captchas.clear();
+    this.activeAccountId = null;
   }
 
   credentialsReady(): boolean {
-    return this.hasCredentials() && Boolean(this.store?.config("active_account"));
+    return this.hasCredentials() && this.secrets.accountIds().length > 0;
   }
 
   setOutputRoot(path: string): void {
@@ -289,8 +336,10 @@ export class WebRuntime {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(event: RuntimeEvent): void {
-    const text = this.describe(event);
+  private emit(event: RuntimeEvent, accountId?: string): void {
+    const label = accountId ? `[${accountId.slice(0, 8)}] ` : "";
+    const raw = this.describe(event);
+    const text = event.type === "progress" ? raw : label + raw;
     const at = new Date().toISOString();
     this.eventLog.push({ at, type: event.type, text });
     if (this.eventLog.length > 300) this.eventLog.shift();
@@ -323,13 +372,16 @@ export class WebRuntime {
     }
   }
 
-  // 启动后台执行器（幂等）。
-  async start(): Promise<void> {
-    if (this.started) return;
+  // 启动后台执行器（幂等）：不传 accountId 时启动所有已配置账号，每个账号独立并行。
+  async start(accountId?: string): Promise<void> {
     if (!this.credentialsReady()) throw new AppError("login_required");
-    const account = this.store.config("active_account")!;
+    const ids = accountId ? [accountId] : await this.sessionManager.accounts();
+    for (const id of ids) await this.startAccount(id);
+  }
+
+  private async startAccount(account: string): Promise<void> {
+    if (this.runtimes.has(account)) return;
     console.log(`[start] 引擎启动 account=${account}`);
-    this.accountId = account;
     // 容器重启后 captcha 缓存丢失，按持久化的账号 ID 重新预热。
     await this.ensureCaptcha(account);
     // 清掉上次运行残留的所有运行时标记：暂停、限流、队列暂停都是上一次进程对当时环境
@@ -348,7 +400,7 @@ export class WebRuntime {
       if (residual) parts.push(`暂停=${residual.reason}`);
       if (rateLimited) parts.push("限流");
       if (queuePaused) parts.push("队列暂停");
-      const msg = `[start] 已清除上次运行残留的 ${parts.join("/")}，恢复扫描与下载`;
+      const msg = `[start][${account.slice(0, 8)}] 已清除上次运行残留的 ${parts.join("/")}，恢复扫描与下载`;
       console.log(msg);
       this.eventLog.push({ at: new Date().toISOString(), type: "info", text: msg });
     }
@@ -356,7 +408,7 @@ export class WebRuntime {
     // 这些文件会卡住、part 不改名、云盘副本不回收。更新后重启时把这类误判恢复为可调度状态。
     const revived = this.store.reviveReconciliationAttention(account);
     if (revived > 0) {
-      const msg = `[start] 已恢复 ${revived} 个被误判为需核对的文件，重新排队下载`;
+      const msg = `[start][${account.slice(0, 8)}] 已恢复 ${revived} 个被误判为需核对的文件，重新排队下载`;
       console.log(msg);
       this.eventLog.push({ at: new Date().toISOString(), type: "info", text: msg });
     }
@@ -368,115 +420,132 @@ export class WebRuntime {
     for (const share of this.store.shares(account)) {
       if (!share.outputRoot || share.outputRoot === root) continue;
       try { await mkdir(share.outputRoot, { recursive: true }); }
-      catch (err) { console.log(`[start] 预建分享目录失败 ${share.outputRoot}: ${String((err as Error)?.message ?? err)}`); }
+      catch (err) { console.log(`[start][${account.slice(0, 8)}] 预建分享目录失败 ${share.outputRoot}: ${String((err as Error)?.message ?? err)}`); }
     }
     const filesystem = systemFiles();
     const secrets = this.secrets;
-    const client = new PikpakClient(this.sessionManager, this.store, apiTransport);
+    // 每个账号独立的 transport：drive 请求注入该账号自己的 captcha token。
+    const transport = createAccountTransport(account);
+    const client = new PikpakClient(this.sessionManager, this.store, transport);
     const drive = new Drive(client, account);
     const tier = new AccountTier(client, account, this.store);
-    // 省空间串行模式：Web 面向小云盘用户，关闭预转存、单文件串行、下载完成后立即回收副本，
-    // 保证同一时刻云盘里最多只有正在处理的那一份副本，避免转存远快于下载导致空间被占满。
-    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event), undefined, undefined,
+    // 省空间串行模式：每个账号同时只下载 1 个文件，云盘只保留 1 份副本；
+    // 同一个文件使用多连接 Range 并行下载，全部写入同一个 .pikpak-part。
+    const engine = new Engine(this.store, secrets, drive, filesystem, event => this.emit(event, account), undefined, undefined,
       { tier, incrementalScan: true, serialSave: true });
     const receiver = new IntakeReceiver(this.store, secrets, account, root);
     const session = new RuntimeSession(this.store, account, engine, receiver, dummyClipboard);
     // 关闭剪贴板监听：Web 只走手动提交。
     this.store.setConfig("clipboard_watch", "0");
-    this.session = session;
-    this.engine = engine;
-    this.abort = new AbortController();
-    this.started = true;
-    this.running = session.run(this.abort.signal)
-      .catch(err => { this.eventLog.push({ at: new Date().toISOString(), type: "error", text: String(err?.message ?? err) }); })
+    const abort = new AbortController();
+    const running = session.run(abort.signal)
+      .catch(err => { this.eventLog.push({ at: new Date().toISOString(), type: "error", text: `[${account.slice(0, 8)}] ${String(err?.message ?? err)}` }); })
       .finally(async () => { await filesystem.close(); });
+    this.runtimes.set(account, { accountId: account, session, engine, abort, running, transport });
   }
 
-  async stopRuntime(): Promise<void> {
-    this.abort?.abort();
-    if (this.running) await Promise.race([this.running, new Promise(r => setTimeout(r, 8000))]);
-    this.started = false;
-    this.session = null;
-    this.engine = null;
-    this.abort = null;
-    this.running = null;
+  async stopRuntime(accountId?: string): Promise<void> {
+    const ids = accountId ? [accountId] : [...this.runtimes.keys()];
+    for (const id of ids) {
+      const runtime = this.runtimes.get(id);
+      if (!runtime) continue;
+      runtime.abort.abort();
+      if (runtime.running) await Promise.race([runtime.running, new Promise(r => setTimeout(r, 8000))]);
+      this.runtimes.delete(id);
+    }
   }
 
-  // 提交分享任务；text 可以是链接+提取码，或整段复制的分享文本。
-  async submit(text: string): Promise<{ ok: boolean; ids: string[]; issues: string[]; reason?: string }> {
-    if (!this.credentialsReady()) return { ok: false, ids: [], issues: [], reason: "login_required" };
-    if (!this.started) await this.start();
-    const result = await this.session!.command({ kind: "submitText", text });
+  // 提交分享任务；可指定账号，默认提交到当前账号。
+  async submit(text: string, accountId?: string): Promise<{ ok: boolean; ids: string[]; issues: string[]; reason?: string }> {
+    const account = accountId ?? await this.activeAccount();
+    if (!account) return { ok: false, ids: [], issues: [], reason: "login_required" };
+    await this.start(account);
+    const runtime = this.runtimes.get(account)!;
+    const result = await runtime.session.command({ kind: "submitText", text });
     return result.ok
       ? { ok: true, ids: result.ids, issues: result.issues }
       : { ok: false, ids: [], issues: [], reason: result.reason };
   }
 
   // 补填提取码。
-  async setPassCode(id: string, passCode: string): Promise<{ ok: boolean; reason?: string }> {
-    if (!this.session) return { ok: false, reason: "not_running" };
-    const result = await this.session.command({ kind: "setPassCode", id, passCode });
+  async setPassCode(id: string, passCode: string, accountId?: string): Promise<{ ok: boolean; reason?: string }> {
+    const account = accountId ?? this.accountOfJob(id) ?? await this.activeAccount();
+    const runtime = account ? this.runtimes.get(account) : null;
+    if (!runtime) return { ok: false, reason: "not_running" };
+    const result = await runtime.session.command({ kind: "setPassCode", id, passCode });
     return result.ok ? { ok: true } : { ok: false, reason: result.reason };
   }
 
-  // 任务列表（含进度）。
-  jobs(): JobView[] {
+  // 任务列表（含进度）：默认返回所有账号的任务。
+  jobs(accountId?: string): JobView[] {
     if (!this.store) return [];
-    const account = this.store.config("active_account");
-    if (!account) return [];
-    const shares = this.store.shares(account);
-    return shares.map(share => {
-      const views = this.store.fileViews(account, share.id);
-      let bytes = 0n, size = 0n, completed = 0;
-      for (const f of views) {
-        bytes += f.checkpoint ?? 0n;
-        size += f.size ?? 0n;
-        if (f.state === "completed") completed += 1;
+    const ids = accountId ? [accountId] : this.secrets.accountIds();
+    const result: JobView[] = [];
+    for (const account of ids) {
+      for (const share of this.store.shares(account)) {
+        const views = this.store.fileViews(account, share.id);
+        let bytes = 0n, size = 0n, completed = 0;
+        for (const f of views) {
+          bytes += f.checkpoint ?? 0n;
+          size += f.size ?? 0n;
+          if (f.state === "completed") completed += 1;
+        }
+        const summary = this.store.summary(account, share.id);
+        const percent = size > 0n ? Math.min(100, Math.round(Number(bytes * 100n / size))) : 0;
+        result.push({
+          id: share.id,
+          accountId: account,
+          shareId: share.remoteId,
+          title: share.title ?? null,
+          state: summary.status,
+          cancelled: Boolean(share.cancelled),
+          bytes: Number(bytes),
+          size: Number(size),
+          percent,
+          reason: summary.reason ?? null,
+          files: summary.total,
+          completed: summary.completed,
+        });
       }
-      const summary = this.store.summary(account, share.id);
-      const percent = size > 0n ? Math.min(100, Math.round(Number(bytes * 100n / size))) : 0;
-      return {
-        id: share.id,
-        shareId: share.remoteId,
-        title: share.title ?? null,
-        state: summary.status,
-        cancelled: Boolean(share.cancelled),
-        bytes: Number(bytes),
-        size: Number(size),
-        percent,
-        reason: summary.reason ?? null,
-        files: summary.total,
-        completed: summary.completed,
-      };
-    });
+    }
+    return result;
   }
 
-  // 取消 / 重试 / 删除任务。
-  async cancel(id: string): Promise<void> { if (this.session) await this.session.command({ kind: "cancel", id }); }
+  private async runtimeFor(id: string): Promise<{ account: string; runtime: AccountRuntime | null }> {
+    const account = this.accountOfJob(id) ?? await this.activeAccount() ?? "";
+    let runtime = this.runtimes.get(account) ?? null;
+    if (!runtime && account && this.credentialsReady()) {
+      await this.start(account);
+      runtime = this.runtimes.get(account) ?? null;
+    }
+    return { account, runtime };
+  }
+
+  async cancel(id: string): Promise<void> {
+    const { runtime } = await this.runtimeFor(id);
+    if (runtime) await runtime.session.command({ kind: "cancel", id });
+  }
   // 取消任务（仅打取消标记，保留记录，可重试/重新添加）。
   async cancelJob(id: string): Promise<void> {
-    if (this.session) await this.session.command({ kind: "cancel", id });
-    else {
-      const account = this.store?.config("active_account");
-      if (account) this.store.cancel(account, id);
-    }
+    const { account, runtime } = await this.runtimeFor(id);
+    if (runtime) await runtime.session.command({ kind: "cancel", id });
+    else if (account) this.store.cancel(account, id);
   }
   async retry(id: string): Promise<void> {
-    console.log(`[retry] 收到重试请求 id=${id} session=${this.session ? "有" : "无"}`);
-    if (!this.session && this.credentialsReady()) {
-      // 引擎尚未启动（如刚重启、自动恢复未完成）：先启动，确保重试的任务有人消费。
-      await this.start();
+    const { account, runtime } = await this.runtimeFor(id);
+    console.log(`[retry] 收到重试请求 id=${id} account=${account} session=${runtime ? "有" : "无"}`);
+    if (runtime) await runtime.session.command({ kind: "retry", id });
+    else if (account) this.store.retry(account, id);
+    if (account) {
+      const s = this.store.summary(account, id);
+      console.log(`[retry] 完成后状态 status=${s.status} total=${s.total} reason=${s.reason ?? "none"}`);
     }
-    if (this.session) await this.session.command({ kind: "retry", id });
-    else { this.store.retry(this.store.config("active_account")!, id); }
-    const s = this.store.summary(this.store.config("active_account")!, id);
-    console.log(`[retry] 完成后状态 status=${s.status} total=${s.total} reason=${s.reason ?? "none"}`);
   }
   async deleteJob(id: string): Promise<void> {
-    const account = this.store?.config("active_account");
+    const { account, runtime } = await this.runtimeFor(id);
     if (!account) return;
     // 先取消在途任务，停止下载/扫描，避免删除后引擎又写回记录。
-    if (this.session) await this.session.command({ kind: "cancel", id });
+    if (runtime) await runtime.session.command({ kind: "cancel", id });
     else this.store.cancel(account, id);
     // 级联删除本地任务记录（不动云盘副本与已下载文件）。
     const reference = this.store.deleteShare(account, id);
@@ -487,27 +556,44 @@ export class WebRuntime {
     console.log(`[delete] 已删除任务 ${id}`);
   }
 
-  account(): { id: string; name: string | null; email: string | null } | null {
-    const id = this.store?.config("active_account");
-    if (!id) return null;
-    // 名称/邮箱从已保存的会话资料读取较麻烦，这里返回 ID 即可。
-    return { id, name: null, email: null };
+  // 所有已配置账号的资料（名称/邮箱从会话资料读取，失败则只返回 ID）。
+  async accounts(): Promise<Array<{ id: string; name: string | null; email: string | null }>> {
+    const ids = await this.sessionManager.accounts();
+    const result: Array<{ id: string; name: string | null; email: string | null }> = [];
+    for (const id of ids) {
+      try {
+        const profile = await this.sessionManager.profile(id);
+        result.push({ id, name: profile.name, email: profile.email });
+      } catch { result.push({ id, name: null, email: null }); }
+    }
+    return result;
+  }
+
+  // 切换默认提交账号。
+  async activateAccount(accountId: string): Promise<void> {
+    const ids = await this.sessionManager.accounts();
+    if (!ids.includes(accountId)) throw new AppError("login_required");
+    this.store.setConfig("active_account", accountId);
+    this.activeAccountId = accountId;
   }
 
   events(since = 0): Array<{ at: string; type: string; text: string }> { return this.eventLog.slice(since); }
 
-  status(): { ready: boolean; running: boolean; account: string | null; outputRoot: string | null; jobs: number } {
+  async status(): Promise<{ ready: boolean; running: boolean; account: string | null; accounts: Array<{ id: string; running: boolean; jobs: number }>; outputRoot: string | null; jobs: number }> {
+    const ids = await this.sessionManager.accounts();
+    const accounts = ids.map(id => ({ id, running: this.runtimes.has(id), jobs: this.store.shares(id).length }));
     return {
-      ready: this.credentialsReady(),
-      running: this.started,
-      account: this.store?.config("active_account") ?? null,
+      ready: ids.length > 0,
+      running: this.runtimes.size > 0,
+      account: await this.activeAccount(),
+      accounts,
       outputRoot: this.store?.config("output_root") ?? null,
-      jobs: this.store ? this.store.shares(this.store.config("active_account") ?? "").length : 0,
+      jobs: accounts.reduce((sum, item) => sum + item.jobs, 0),
     };
   }
 
   close(): void {
-    this.abort?.abort();
+    for (const runtime of this.runtimes.values()) runtime.abort.abort();
     this.store?.close();
     this.lock?.release();
   }

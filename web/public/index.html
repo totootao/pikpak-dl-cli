@@ -18,6 +18,12 @@
   </header>
 
   <main class="main">
+    <!-- 多账号概览 -->
+    <section id="accountBar" class="card account-bar hidden">
+      <div class="card-head"><h2>已配置账号</h2><span class="badge" id="accountCount">0 个</span></div>
+      <div id="accountList" class="account-list"></div>
+    </section>
+
     <!-- 未配置凭证时的引导 -->
     <section id="setupBanner" class="banner hidden">
       <div class="banner-icon">🔑</div>
@@ -30,8 +36,12 @@
 
     <!-- 提交任务 -->
     <section class="card">
-      <div class="card-head"><h2>新建下载任务</h2><span class="badge">同时只下载 1 个</span></div>
-      <p class="muted">粘贴 PikPak 分享链接和提取码（支持官方复制的整段分享文本）。</p>
+      <div class="card-head"><h2>新建下载任务</h2><span class="badge">每个账号同时只下载 1 个</span></div>
+      <p class="muted">选择账号后粘贴 PikPak 分享链接和提取码（支持官方复制的整段分享文本）。多个账号会并行下载。</p>
+      <div class="field">
+        <label>使用账号</label>
+        <select id="submitAccount"></select>
+      </div>
       <textarea id="shareInput" rows="4" placeholder="https://mypikpak.com/s/xxxxxx&#10;提取码：abcd"></textarea>
       <div class="row">
         <span id="submitHint" class="hint-inline"></span>
@@ -41,7 +51,13 @@
 
     <!-- 任务列表 -->
     <section class="card">
-      <div class="card-head"><h2>任务列表</h2><button id="refreshBtn" class="btn-ghost">刷新</button></div>
+      <div class="card-head">
+        <h2>任务列表</h2>
+        <div class="row">
+          <select id="filterAccount"><option value="">全部账号</option></select>
+          <button id="refreshBtn" class="btn-ghost">刷新</button>
+        </div>
+      </div>
       <div id="jobList" class="job-list">
         <div class="empty">暂无任务</div>
       </div>
@@ -93,9 +109,15 @@
       </div>
     </div>
 
+    <div class="field">
+      <label>已配置账号</label>
+      <p class="muted small">可添加多个账号并行下载；每个账号的会话、任务与验证码相互独立。</p>
+      <div id="settingsAccounts" class="account-list"></div>
+    </div>
+
     <div class="field danger-zone">
       <label>危险操作</label>
-      <button id="clearCreds" class="btn-danger">清除 PikPak 凭证</button>
+      <button id="clearCreds" class="btn-danger">清除全部 PikPak 凭证</button>
     </div>
   </div>
 </div>
