@@ -8,6 +8,9 @@ export type SpaceResult = "ready" | "waiting_space" | "waiting_sync" | "too_larg
 // 手动释放一份副本的结果：已释放、已不在云盘中、已被改动（改为保护）、被服务端拒绝、已发出但尚未确认、资格已失效。
 export type ReleaseOutcome = { outcome: "released" | "missing" | "changed" | "unconfirmed" | "skipped" } | { outcome: "denied"; reason: string }
   | { outcome: "failed"; error: unknown };
+// App 风格主动清理的结果（对应外置插件 v1.5.1 的 cleanup 返回值）。
+// gone=本次确认已删（删前已 GONE + 删后复查 GONE），still=删后仍在待重试，error=无法判定待重试，changed=身份变更被保护跳过。
+export type CleanupOutcome = { kept: number; gone: number; still: number; error: number; changed: number; bytes: bigint };
 const BATCH = 100, PARALLEL = 4;
 // 最多 limit 个任务同时进行；任一任务抛错时整体抛出。
 async function limited<T>(items: readonly T[], limit: number, action: (item: T) => Promise<void>): Promise<void> {
@@ -24,7 +27,7 @@ export class SpaceManager {
         const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
         const timer = setTimeout(done, ms); signal?.addEventListener("abort", done, { once: true });
       });
-    }, private readonly now = Date.now) {}
+    }, private readonly now = Date.now, private readonly log: (message: string) => void = () => {}) {}
   private async *candidates(): AsyncGenerator<ReclaimCandidate> {
     let after: { completedAt: bigint; remoteId: string } | undefined;
     while (true) {
@@ -232,5 +235,106 @@ export class SpaceManager {
       await this.wait(5000, signal);
     }
     this.store.updateOperation(this.drive.accountId, operation.id, { status: "attention" }); return false;
+  }
+
+  // ===== App 风格主动清理（移植自外置插件 PikPakShare v1.5.1 的 cleanup）=====
+  // 规则：只保留最近用到的 keep 个副本（这里默认 1），其余按「删前实查 → batchDelete →
+  // 删后实查」处理；只有 probeFile 确认 GONE 才把副本标记 deleted（清账本），EXISTS/ERROR
+  // 保留 retained 待下次重试。绝不依赖配额是否同步（那是本文件旧逻辑删不掉的病根）。
+  // 安全边界：候选全部来自 candidates()（ownership=created + evidence + 已完成 + retained），
+  // 删前再用 unchangedOwnedCopy 核对身份/名称/目录/大小/指纹，只删本工具自己转存的副本。
+  // 全程吞掉异常、绝不阻塞下载主流程；每步都写日志供 docker logs 查缺补漏。
+  async cleanup(keep = 1, signal?: AbortSignal): Promise<CleanupOutcome> {
+    const account = this.drive.accountId;
+    const outcome: CleanupOutcome = { kept: 0, gone: 0, still: 0, error: 0, changed: 0, bytes: 0n };
+    this.log(`[云端清理] 开始：保留最近 ${keep} 个转存副本`);
+    // 收集全部合法候选（completedAt 升序，最后一个最新）。
+    const all: ReclaimCandidate[] = [];
+    for await (const candidate of this.candidates()) {
+      if (signal?.aborted) throw signal.reason ?? Error("interrupted");
+      all.push(candidate);
+    }
+    outcome.kept = Math.min(keep, all.length);
+    if (all.length <= keep) {
+      this.log(`[云端清理] 转存副本 ${all.length} 个，<=${keep} 无需清理`);
+      return outcome;
+    }
+    // 保留最近 keep 个，其余待删。
+    const toDelete = all.slice(0, all.length - keep);
+    this.log(`[云端清理] 共 ${all.length} 个，保留最近 ${keep} 个，待删 ${toDelete.length} 个`);
+
+    // ① 删前实查：先确认这些 id 是否还在云端；并做身份核对（只删自己的）。
+    //    GONE → 直接标记 deleted 清账本（之前删过但状态没同步）；
+    //    EXISTS → 核对身份后加入删除队列；identity changed → 保护跳过；ERROR → 保留待重试。
+    const delIds: string[] = [], delCandidates: ReclaimCandidate[] = [];
+    for (const candidate of toDelete) {
+      if (signal?.aborted) throw signal.reason ?? Error("interrupted");
+      const probe = await this.drive.probeFile(candidate.remoteId, signal);
+      this.log(`[云端清理] 删前实查 id=${candidate.remoteId} → ${probe.state} HTTP=${probe.http} code=${probe.code} ${probe.detail}`);
+      if (probe.state === "GONE") {
+        this.store.copyState(account, candidate.id, "deleted");
+        outcome.gone++; outcome.bytes += candidate.size;
+        this.log(`[云端清理]   删前已 GONE，直接清账本 ${candidate.remoteId}`);
+        continue;
+      }
+      if (probe.state === "ERROR") {
+        outcome.error++;
+        this.log(`[云端清理]   删前无法判定（${probe.detail}），保留待下次重试 ${candidate.remoteId}`);
+        continue;
+      }
+      // EXISTS：核对是否仍是本工具转存的那一份（防止 id 被复用 / 文件被替换）。
+      let metadata: Record<string, unknown>;
+      try { metadata = await this.drive.metadata(candidate.remoteId, signal); }
+      catch { outcome.error++; continue; }
+      if (!candidate.evidence || !unchangedOwnedCopy(candidate.evidence, metadata)) {
+        this.store.copyState(account, candidate.id, "protected");
+        outcome.changed++;
+        this.log(`[云端清理]   身份/指纹变更，已保护跳过 ${candidate.remoteId}`);
+        continue;
+      }
+      delIds.push(candidate.remoteId); delCandidates.push(candidate);
+    }
+    if (!delIds.length) {
+      this.log(`[云端清理] 完成：无待删副本（确认已删 ${outcome.gone}，无法判定 ${outcome.error}，变更保护 ${outcome.changed}）`);
+      return outcome;
+    }
+
+    // ② batchDelete：批量永久删除（回收站仍占配额，必须用 batchDelete）。
+    //    以副本不可见为准确认，不等待配额反映。发送失败只影响本批，其余保留待重试。
+    this.log(`[云端清理] batchDelete 提交删除 ${delIds.length} 个（ids=${delIds.join(",")}）`);
+    for (let start = 0; start < delIds.length; start += BATCH) {
+      if (signal?.aborted) throw signal.reason ?? Error("interrupted");
+      const batch = delIds.slice(start, start + BATCH);
+      try {
+        const result = await this.drive.api.request(account, "/drive/v1/files:batchDelete", {
+          ...(signal ? { signal } : {}), method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: batch }),
+        }, undefined, { quiet: true });
+        this.log(`[云端清理]   batchDelete 原始响应 status=200 body=${JSON.stringify(result).substring(0, 200)}（返回成功≠真删，见下方复查）`);
+      } catch (error) {
+        this.log(`[云端清理]   batchDelete 批次失败：${error instanceof Error ? error.message : String(error)}，本批保留待下次重试`);
+        // 发送失败：本批全部计入 error，保留 retained 待重试。
+        for (let j = start; j < Math.min(start + BATCH, delCandidates.length); j++) outcome.error++;
+      }
+    }
+
+    // ③ 删后实查：这是判定「到底删没删」的唯一依据（只看文件在不在，不看配额）。
+    //    只有 GONE 才标记 deleted 清账本；EXISTS（服务端接受但没真删）/ERROR 保留待重试。
+    for (const candidate of delCandidates) {
+      if (signal?.aborted) throw signal.reason ?? Error("interrupted");
+      const probe = await this.drive.probeFile(candidate.remoteId, signal);
+      this.log(`[云端清理] 删后实查 id=${candidate.remoteId} → ${probe.state} HTTP=${probe.http} code=${probe.code} ${probe.detail}`);
+      if (probe.state === "GONE") {
+        this.store.copyState(account, candidate.id, "deleted");
+        outcome.gone++; outcome.bytes += candidate.size;
+      } else if (probe.state === "EXISTS") {
+        outcome.still++;
+        this.log(`[云端清理]   删后仍在，保留待下次重试 ${candidate.remoteId}`);
+      } else {
+        outcome.error++;
+        this.log(`[云端清理]   删后无法判定（${probe.detail}），保留待下次重试 ${candidate.remoteId}`);
+      }
+    }
+    this.log(`[云端清理] 完成：确认已删 GONE=${outcome.gone}，仍在 EXISTS=${outcome.still}（待重试），无法判定 ERROR=${outcome.error}，变更保护=${outcome.changed}，保留 ${outcome.kept}`);
+    return outcome;
   }
 }

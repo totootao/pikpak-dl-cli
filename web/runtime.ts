@@ -267,8 +267,10 @@ export class WebRuntime {
     const id = await identity(tokens.accessToken, apiTransport);
     await this.probeQuota(tokens.accessToken);
     // 只接受新会话，不再 logout：其他账号的 token 与任务必须保留。
-    const accountId = await this.sessionManager.accept(
-      { ...tokens, refreshToken: tokens.refreshToken ?? fallbackRefreshToken }, client);
+    const refreshToken = tokens.refreshToken ?? fallbackRefreshToken;
+    // exactOptionalPropertyTypes：refreshToken 为 undefined 时不能显式写进对象。
+    const acceptTokens: Tokens = refreshToken ? { ...tokens, refreshToken } : { accessToken: tokens.accessToken, expiresIn: tokens.expiresIn, ...(tokens.scope ? { scope: tokens.scope } : {}) };
+    const accountId = await this.sessionManager.accept(acceptTokens, client);
     this.store.ensureAccount(accountId);
     this.store.setConfig("active_account", accountId);
     this.store.clearAuthenticationPause(accountId);
@@ -356,6 +358,7 @@ export class WebRuntime {
       case "stopped": return "下载引擎已停止";
       case "received": return `已接收任务${id}`;
       case "trace": return `trace: ${event.reason ?? ""}`;
+      case "cloud_cleanup": return `云端清理: ${event.reason ?? ""}`;
       case "scanning": return `正在扫描分享${id}`;
       case "scan_error": return `扫描失败${id}：${event.reason ?? "未知错误"}`;
       case "saving": return `正在转存${id}`;
@@ -442,6 +445,9 @@ export class WebRuntime {
       .catch(err => { this.eventLog.push({ at: new Date().toISOString(), type: "error", text: `[${account.slice(0, 8)}] ${String(err?.message ?? err)}` }); })
       .finally(async () => { await filesystem.close(); });
     this.runtimes.set(account, { accountId: account, session, engine, abort, running, transport });
+    // App 风格主动清理：引擎启动后强制清理一次历史遗留/超额转存副本（异步不阻塞下载）。
+    // 只留最近用到的 1 份，删前删后按 id 实查确认真删了才清账本，全链路日志见 docker logs。
+    void engine.cleanupCloud(true, abort.signal);
   }
 
   async stopRuntime(accountId?: string): Promise<void> {
@@ -496,7 +502,7 @@ export class WebRuntime {
           id: share.id,
           accountId: account,
           shareId: share.remoteId,
-          title: share.title ?? null,
+          title: null,
           state: summary.status,
           cancelled: Boolean(share.cancelled),
           bytes: Number(bytes),

@@ -86,7 +86,27 @@ export class Engine {
       signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
     }));
     this.wait = delay;
-    this.restore = new Restore(store, secrets, drive, delay); this.space = new SpaceManager(store, drive, delay);
+    this.restore = new Restore(store, secrets, drive, delay);
+    this.space = new SpaceManager(store, drive, delay, undefined,
+      message => this.event({ type: "cloud_cleanup", reason: message }));
+  }
+  // App 风格主动清理的后台调度：开播/下载完成后由 Web 层调用，带 60s 限频，不阻塞下载主流程。
+  private lastCloudCleanupAt = 0;
+  private static readonly CLOUD_CLEANUP_INTERVAL = 60_000;
+  async cleanupCloud(force = false, signal?: AbortSignal): Promise<{ ran: boolean; outcome?: Awaited<ReturnType<SpaceManager["cleanup"]>> }> {
+    const now = Date.now();
+    if (!force && now - this.lastCloudCleanupAt < Engine.CLOUD_CLEANUP_INTERVAL) {
+      this.event({ type: "cloud_cleanup", reason: `[云端清理] 跳过：限频内（距上次 ${now - this.lastCloudCleanupAt}ms < ${Engine.CLOUD_CLEANUP_INTERVAL}ms）` });
+      return { ran: false };
+    }
+    this.lastCloudCleanupAt = now;
+    try {
+      const outcome = await this.exclusive(() => this.space.cleanup(1, signal));
+      return { ran: true, outcome };
+    } catch (error) {
+      this.event({ type: "cloud_cleanup", reason: `[云端清理] 异常：${error instanceof Error ? error.message : String(error)}（已吞掉，不影响下载）` });
+      return { ran: false };
+    }
   }
   private readonly wait: (ms: number, signal?: AbortSignal) => Promise<void>;
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
@@ -97,6 +117,9 @@ export class Engine {
     if (event.type === "completed" || event.type === "copy_released") this.presaveWaitUntil = 0;
     this.report(event);
     for (const listener of this.listeners) listener(event);
+    // App 风格主动清理：仅在 serialSave（省空间/Web/Docker）模式下，每个文件下载完成后触发一次
+    // （后台异步 + 60s 限频，不阻塞）。CLI 普通模式与测试不触发，避免干扰；Web 启动后另有一次强制清理。
+    if (event.type === "completed" && this.options.serialSave) void this.cleanupCloud();
   }
   private pause(reason: "authentication" | "permission" | "local_space" | "target_unavailable" | "database" | "traffic_quota", fileId?: string): void {
     if (reason === "database") this.blocked = true;
